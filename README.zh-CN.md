@@ -2,20 +2,34 @@
 
 [English](README.md) | **中文**
 
-一个 [Paseo](https://paseo.sh) 插件：任务列表保存在纯 Markdown
-`TODO.md` 文件中 —— 一个收件箱列表（`~/TODO.md`）和每个项目一个列表
-（`<project root>/TODO.md`），并呈现在应用各处。
+**原生融入 [Paseo](https://paseo.sh) 的纯 Markdown 任务清单。**  
+一个全局收件箱（`~/TODO.md`）加每个项目独立的 `TODO.md` —— 人类可读、Git 友好、AI Agent 也能直接读写，零厂商锁定。
 
-完整功能介绍见 [OVERVIEW.md](OVERVIEW.md)。
+<p align="center">
+  <img src="assets/todo-screen.png" alt="Paseo TODO 主界面汇总收件箱与各项目任务列表，支持筛选与进度条" width="100%" />
+</p>
+<p align="center">
+  <img src="assets/todo-tab.png" alt="Explorer TODO 标签页与纯 Markdown TODO.md 双向同步及工作区绑定视图" width="49%" />
+  <img src="assets/composer-pill.png" alt="聊天输入框上方的 TODO composer pill 及快捷任务浮层" width="49%" />
+</p>
 
-## 功能
+## 安装
 
-- TODO 页面汇总所有列表，带筛选与进度
-- Explorer TODO 标签页显示当前工作区所属项目的列表
-- 项目存在未完成任务时，聊天输入框上方显示 composer pill
-- `/todo` 斜杠命令与 Command Center 动作
-- 勾选、行内编辑、备注，拖拽排序或跨列表移动任务
-- 将任务绑定到工作区，随时一键跳转回去
+需要 Paseo `>= 0.15.4`：
+
+```bash
+paseo plugin add versun/todo
+```
+
+## 核心特性
+
+- **统一 TODO 视图** — 在一个页面汇总所有清单，支持 `All / Inbox / Projects` 筛选、进度条与快速切换目标列表添加任务。
+- **随时触手可及** — 在 **Explorer TODO 标签页**、聊天框上方 **`TODO · N` 胶囊**、`/todo [任务]` 斜杠命令和 Command Center 中无缝操作。
+- **工作区一键直达** — 将任务绑定到对应 Paseo 工作区，随时一键跳转回原会话上下文。
+- **顺滑编辑体验** — 支持勾选、行内编辑、多行备注，以及长按拖拽排序或跨项目移动任务。
+- **纯 Markdown 存储** — 基于标准 `- [ ]` 复选框语法，保留原文件格式与换行风格，并在并发修改时防止误写。
+
+完整功能说明见 [OVERVIEW.md](OVERVIEW.md)。
 
 ## 开发
 

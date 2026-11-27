@@ -2,21 +2,34 @@
 
 **English** | [中文](README.zh-CN.md)
 
-A [Paseo](https://paseo.sh) plugin that keeps task lists in plain Markdown
-`TODO.md` files — one Inbox (`~/TODO.md`) and one per project
-(`<project root>/TODO.md`) — and surfaces them throughout the app.
+**Plain Markdown `TODO.md` task lists, built right into [Paseo](https://paseo.sh).**  
+One Inbox (`~/TODO.md`) plus one list per project (`<project>/TODO.md`) — human-readable, Git-friendly, and directly accessible to your coding agents with zero lock-in.
 
-See [OVERVIEW.md](OVERVIEW.md) for the full feature tour.
+<p align="center">
+  <img src="assets/todo-screen.png" alt="Paseo TODO screen aggregating Inbox and project task lists with filters and progress tracking" width="100%" />
+</p>
+<p align="center">
+  <img src="assets/todo-tab.png" alt="Explorer TODO tab synced side-by-side with plain Markdown TODO.md and workspace linking" width="49%" />
+  <img src="assets/composer-pill.png" alt="Composer TODO pill and open popover above the chat input" width="49%" />
+</p>
 
-## Features
+## Install
 
-- TODO screen aggregating every list, with filters and progress
-- Explorer TODO tab for the current workspace's project
-- Composer pill above the chat input while the project has open tasks
-- `/todo` slash command and Command Center actions
-- Check off, inline-edit, notes, and drag to reorder or move tasks
-  between lists
-- Bind a task to a workspace and jump back to it anytime
+Requires Paseo `>= 0.15.4`:
+
+```bash
+paseo plugin add versun/todo
+```
+
+## Highlights
+
+- **Unified TODO screen** — View all lists in one place with `All / Inbox / Projects` filters, progress tracking, and quick-add target chips.
+- **Always in flow** — Access the current project's tasks from the **Explorer TODO tab**, the **`TODO · N` composer pill**, `/todo [task]`, or Command Center.
+- **Workspace linking** — Bind any task to a Paseo workspace and jump straight back into that session with one click.
+- **Effortless editing** — Check off, inline-edit, attach notes, and long-press drag to reorder or move tasks across lists.
+- **Zero lock-in** — Reads and writes standard `- [ ]` Markdown checklists while preserving your formatting and guarding against concurrent edits.
+
+See [OVERVIEW.md](OVERVIEW.md) for the complete reference.
 
 ## Development
 

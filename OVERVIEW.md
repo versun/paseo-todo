@@ -1,22 +1,25 @@
-TODO keeps task lists in plain Markdown `TODO.md` files on the daemon machine — an Inbox list in `~/TODO.md` plus one list per project in `<project root>/TODO.md`.
+TODO manages task lists backed by plain Markdown `TODO.md` files on the daemon machine, with an Inbox in `~/TODO.md` and one list per project in `<project root>/TODO.md`. Because tasks live in standard Markdown files, both you and your coding agents can read and edit them directly.
 
-## Where tasks show up
+Requires Paseo 0.15.4 or later.
 
-- **TODO screen** — every list in one place, filterable by All / Inbox / Projects with open counts, a done summary, and a progress bar. The field at the top adds a task to the target picked in the chips above it (Inbox by default; taskless projects stay selectable, and the first add creates their file). The sidebar item shows the total open count.
-- **Explorer TODO tab** — the current workspace's project list with its own add field, even before `TODO.md` exists. A workspace rooted at `~` gets the Inbox list; one rooted at `~/.paseo` has none.
-- **Composer pill** — `TODO · N` appears above the chat input while the workspace's project has open tasks; press it to work those tasks or open the Explorer tab.
-- **`/todo [task]`** — adds a task to the workspace's project list and opens the Explorer tab (no argument just opens it).
-- **Command Center** — "Open TODO" and "Open workspace TODO" actions.
+## Where tasks appear
+
+- **TODO screen**: Aggregates Inbox and project lists with All, Inbox, and Projects filters, open counts, a progress bar, and target chips for adding tasks. The sidebar item displays the total open count.
+- **Explorer TODO tab**: Displays the current workspace's project list with an add field, even before `TODO.md` exists. Workspaces rooted at `~` use the Inbox list; workspaces rooted at `~/.paseo` have no list.
+- **Composer pill**: Shows `TODO · N` above the chat input whenever the project has open tasks, opening a popover to work through tasks or jump to the Explorer tab.
+- **`/todo [task]`**: Adds a task to the workspace's project list and opens the Explorer tab (run without an argument to open the tab).
+- **Command Center**: Provides "Open TODO" and "Open workspace TODO" actions.
 
 ## Working with tasks
 
-- Press the circle to check a task off, the text to edit it in place (Enter or clicking away saves, Esc cancels).
-- Press the pencil to open the details panel: edit the note, **Link workspace**, or **Delete** the task.
-- **Link workspace** binds the task to the current workspace; bound tasks show a chip that jumps straight back to it, marked archived once the workspace is gone.
-- Long-press a row and drag: drop between rows to reorder, or onto another list to move the task there — it keeps its checked state and note.
-- Completed tasks collapse under each list. Views refresh every couple of seconds.
+- Click the circle to check a task off, or click the text to edit it inline (Enter saves, Esc cancels).
+- Click the pencil icon to edit indented notes, bind the current workspace with **Link workspace**, or **Delete** the task.
+- Linked tasks display a workspace chip for one-click navigation and are marked archived once the workspace is removed.
+- Long-press and drag any row to reorder it within a list or move it to another project while preserving its completion state and note.
+- Completed tasks collapse under each list, and views refresh automatically every few seconds.
 
-## On disk
+## Storage and safety
 
-- Tasks are `- [ ]` checkboxes; indented lines under a task are its note. A bound workspace is stored as `[name](paseo:workspace:<id>)` at the top of the note and renders as a chip that opens it (shown as archived once the workspace is gone).
-- `TODO.md` is created only by adding a task. Edits preserve the rest of the file and its line endings, and are refused if the file changed on disk since the view refreshed — the wrong task is never touched.
+- All data stays local on the daemon host as `- [ ]` Markdown checkboxes with no external network requests.
+- Indented lines beneath a task store its note; a linked workspace is saved at the top of the note as `[name](paseo:workspace:<id>)`.
+- `TODO.md` is created only when you add a task. Edits preserve surrounding content and line endings, and writes are rejected if the file changed on disk since the last refresh.
