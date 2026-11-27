@@ -43,6 +43,7 @@ import {
 import {
   addTodo,
   computeDropTarget,
+  createHorizontalDragScroll,
   createLongPressDrag,
   editTodo,
   eventPoint,
@@ -58,6 +59,7 @@ import {
   toggleTodo,
   updateFile,
   visibleTodoFiles,
+  wheelDeltaToHorizontalPx,
   type ActiveDrop,
   type DragPointEvent,
   type DragZoneRect,
@@ -112,93 +114,116 @@ export function refreshTodoPills() {
 type PaseoApi = PluginClientContext["paseo"];
 
 /* Minimal DOM shapes (the tsconfig has no DOM lib): just what the web-only
- * mouse-scroll fix touches. */
+ * mouse-scroll hook touches. */
+type DomEventListener = (event: unknown) => void;
+type DomEventTarget = {
+  addEventListener(
+    type: string,
+    listener: DomEventListener,
+    options?: boolean | { passive?: boolean },
+  ): void;
+  removeEventListener(
+    type: string,
+    listener: DomEventListener,
+    options?: boolean | { passive?: boolean },
+  ): void;
+};
 type DomMouseEvent = {
   button: number;
+  buttons?: number;
   clientX: number;
   stopPropagation(): void;
   preventDefault(): void;
 };
-type DomWheelEvent = DomMouseEvent & { deltaX: number; deltaY: number; deltaMode: number };
-type DomListenerTarget = {
-  addEventListener(type: string, listener: (event: never) => void, options?: unknown): void;
-  removeEventListener(type: string, listener: (event: never) => void, options?: unknown): void;
+type DomWheelEvent = {
+  deltaX: number;
+  deltaY: number;
+  deltaMode: number;
+  ctrlKey?: boolean;
+  preventDefault(): void;
 };
-type DomScroller = DomListenerTarget & { scrollLeft: number };
+type DomScroller = DomEventTarget & {
+  scrollLeft: number;
+  scrollWidth: number;
+  clientWidth: number;
+};
 
 /**
  * Desktop-web horizontal scrolling for a horizontal ScrollView. React Native
  * Web scrollers only scroll natively for touch drags, trackpad deltaX and
- * shift+wheel: a plain mouse has no way to scroll (the indicator is hidden),
- * so the target-picker pills overflowed without any reachable content. This
- * hook adds wheel translation (vertical wheel → horizontal scroll) and mouse
- * drag-to-scroll with click suppression past a slop. No-op off the DOM web.
+ * shift+wheel: a plain mouse has no way to scroll when the indicator is
+ * hidden. Adds vertical-wheel translation and mouse drag-to-scroll (via
+ * `createHorizontalDragScroll`), only while the scroller actually overflows.
+ * No-op off the DOM web.
  */
 function useHorizontalMouseScroll(ref: { current: NativeScrollView | null }) {
   useEffect(() => {
-    const doc = (globalThis as { document?: DomListenerTarget }).document;
+    const host = globalThis as { document?: DomEventTarget; window?: DomEventTarget };
+    const doc = host.document;
     if (!doc) return;
     const node = ref.current as unknown as {
       getScrollableNode?: () => unknown;
     } | null;
-    const element = node?.getScrollableNode?.() as DomScroller | undefined;
-    if (!element || typeof element.addEventListener !== "function") return;
+    const raw = typeof node?.getScrollableNode === "function" ? node.getScrollableNode() : node;
+    const element = raw as Partial<DomScroller> | null | undefined;
+    if (
+      !element ||
+      typeof element.addEventListener !== "function" ||
+      typeof element.removeEventListener !== "function" ||
+      typeof element.scrollLeft !== "number" ||
+      typeof element.scrollWidth !== "number" ||
+      typeof element.clientWidth !== "number"
+    ) {
+      return;
+    }
+    const scroller = element as DomScroller;
+    const canScroll = () => scroller.scrollWidth > scroller.clientWidth + 1;
+    const drag = createHorizontalDragScroll({
+      canScroll,
+      scrollBy: (deltaX) => {
+        scroller.scrollLeft += deltaX;
+      },
+    });
 
-    const onWheel = (event: DomWheelEvent) => {
-      // Trackpads report the horizontal axis natively; translate only a
-      // vertical-dominant wheel. deltaX is left to the browser's own scrolling.
-      if (Math.abs(event.deltaX) >= Math.abs(event.deltaY)) return;
-      const scale = event.deltaMode === 1 ? 16 : 1;
-      event.preventDefault();
-      element.scrollLeft += event.deltaY * scale;
+    const onWheel: DomEventListener = (event) => {
+      if (!canScroll()) return;
+      const wheel = event as DomWheelEvent;
+      const delta = wheelDeltaToHorizontalPx(wheel, scroller.clientWidth);
+      if (delta === null) return;
+      wheel.preventDefault();
+      scroller.scrollLeft += delta;
+    };
+    const onMouseDown: DomEventListener = (event) => {
+      drag.down(event as DomMouseEvent);
+    };
+    const onMouseMove: DomEventListener = (event) => {
+      const mouse = event as DomMouseEvent;
+      if (drag.move(mouse)) mouse.preventDefault();
+    };
+    const onMouseUp: DomEventListener = () => {
+      drag.up();
+    };
+    const onClickCapture: DomEventListener = (event) => {
+      if (!drag.shouldSuppressClick()) return;
+      const mouse = event as DomMouseEvent;
+      mouse.stopPropagation();
+      mouse.preventDefault();
     };
 
-    const SLOP_PX = 6;
-    let dragging = false;
-    let lastX = 0;
-    let moved = 0;
-    let suppressClick = false;
-    const onMouseDown = (event: DomMouseEvent) => {
-      if (event.button !== 0) return;
-      dragging = true;
-      lastX = event.clientX;
-      moved = 0;
-    };
-    const onMouseMove = (event: DomMouseEvent) => {
-      if (!dragging) return;
-      const delta = event.clientX - lastX;
-      lastX = event.clientX;
-      const previous = moved;
-      moved += delta;
-      if (Math.abs(moved) < SLOP_PX) return;
-      suppressClick = true;
-      // Skipping the sub-slop remainder would add a jump at the moment the
-      // slop is crossed; scroll it along on the crossing move only.
-      const scrollDelta = Math.abs(previous) < SLOP_PX ? moved : delta;
-      element.scrollLeft -= scrollDelta;
-    };
-    const onMouseUp = () => {
-      dragging = false;
-      // The click fires right after mouseup, before the timeout.
-      if (suppressClick) setTimeout(() => (suppressClick = false), 0);
-    };
-    const onClickCapture = (event: DomMouseEvent) => {
-      if (!suppressClick) return;
-      event.stopPropagation();
-      event.preventDefault();
-    };
-
-    element.addEventListener("wheel", onWheel as never, { passive: false });
-    element.addEventListener("mousedown", onMouseDown as never);
-    doc.addEventListener("mousemove", onMouseMove as never);
-    doc.addEventListener("mouseup", onMouseUp as never);
-    element.addEventListener("click", onClickCapture as never, true);
+    scroller.addEventListener("wheel", onWheel, { passive: false });
+    scroller.addEventListener("mousedown", onMouseDown);
+    doc.addEventListener("mousemove", onMouseMove);
+    doc.addEventListener("mouseup", onMouseUp);
+    host.window?.addEventListener("blur", onMouseUp);
+    scroller.addEventListener("click", onClickCapture, true);
     return () => {
-      element.removeEventListener("wheel", onWheel as never);
-      element.removeEventListener("mousedown", onMouseDown as never);
-      doc.removeEventListener("mousemove", onMouseMove as never);
-      doc.removeEventListener("mouseup", onMouseUp as never);
-      element.removeEventListener("click", onClickCapture as never, true);
+      drag.dispose();
+      scroller.removeEventListener("wheel", onWheel);
+      scroller.removeEventListener("mousedown", onMouseDown);
+      doc.removeEventListener("mousemove", onMouseMove);
+      doc.removeEventListener("mouseup", onMouseUp);
+      host.window?.removeEventListener("blur", onMouseUp);
+      scroller.removeEventListener("click", onClickCapture, true);
     };
   }, [ref]);
 }
@@ -1694,6 +1719,187 @@ function EmptyCard({
   );
 }
 
+/** Horizontal project target selector; owns its scroll lifecycle and arrows. */
+function TargetPicker({
+  theme,
+  target,
+  targets,
+  onSelectTarget,
+}: {
+  theme: TodoTheme;
+  target: TodoTarget;
+  targets: TodoTarget[];
+  onSelectTarget: (projectId: string | null) => void;
+}) {
+  const scrollRef = useRef<NativeScrollView>(null);
+  useHorizontalMouseScroll(scrollRef);
+
+  const rowWidthRef = useRef(0);
+  const viewportWidthRef = useRef(0);
+  const contentWidthRef = useRef(0);
+  const scrollXRef = useRef(0);
+  const pendingScrollRef = useRef<{ x: number; until: number } | null>(null);
+  const [edges, setEdges] = useState({
+    overflows: false,
+    canScrollLeft: false,
+    canScrollRight: false,
+  });
+
+  const syncEdges = useCallback(() => {
+    const rowW = rowWidthRef.current;
+    const viewW = viewportWidthRef.current;
+    const contentW = contentWidthRef.current;
+    // Check overflow against the outer row width so showing the scroll arrows
+    // cannot shrink the viewport and oscillate back and forth.
+    const overflows = rowW > 0 && contentW > rowW + 1;
+    const maxScroll = viewW > 0 ? Math.max(contentW - viewW, 0) : null;
+    if (!overflows) {
+      scrollXRef.current = 0;
+      pendingScrollRef.current = null;
+    } else if (maxScroll !== null) {
+      if (scrollXRef.current > maxScroll) scrollXRef.current = maxScroll;
+      if (pendingScrollRef.current && pendingScrollRef.current.x > maxScroll) {
+        pendingScrollRef.current = { ...pendingScrollRef.current, x: maxScroll };
+      }
+    }
+    const x = scrollXRef.current;
+    const canScrollLeft = overflows && x > 1;
+    const canScrollRight = overflows && maxScroll !== null && x < maxScroll - 1;
+    setEdges((prev) =>
+      prev.overflows === overflows &&
+      prev.canScrollLeft === canScrollLeft &&
+      prev.canScrollRight === canScrollRight
+        ? prev
+        : { overflows, canScrollLeft, canScrollRight },
+    );
+  }, []);
+
+  const scrollStep = (direction: -1 | 1) => {
+    const viewW = viewportWidthRef.current;
+    const maxScroll = Math.max(contentWidthRef.current - viewW, 0);
+    if (maxScroll <= 0) return;
+    const step = Math.max(Math.round(viewW * 0.7), 120);
+    const now = Date.now();
+    const pending = pendingScrollRef.current;
+    const baseX = pending && now < pending.until ? pending.x : scrollXRef.current;
+    const nextX = Math.min(Math.max(baseX + direction * step, 0), maxScroll);
+    pendingScrollRef.current = { x: nextX, until: now + 450 };
+    scrollRef.current?.scrollTo({ x: nextX, animated: true });
+  };
+
+  return (
+    <View
+      style={styles.targetPickerRow}
+      onLayout={(event) => {
+        rowWidthRef.current = event.nativeEvent.layout.width;
+        syncEdges();
+      }}
+    >
+      {edges.overflows ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Scroll projects left"
+          disabled={!edges.canScrollLeft}
+          hitSlop={4}
+          onPress={() => scrollStep(-1)}
+          style={({ pressed }) => [
+            styles.targetScrollButton,
+            {
+              backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface1,
+              borderColor: theme.colors.border,
+              opacity: edges.canScrollLeft ? 1 : 0.35,
+            },
+          ]}
+        >
+          <Icon name="ChevronLeft" size={13} color={theme.colors.foregroundMuted} />
+        </Pressable>
+      ) : null}
+
+      <ScrollView
+        ref={scrollRef}
+        horizontal
+        showsHorizontalScrollIndicator={false}
+        keyboardShouldPersistTaps="handled"
+        style={styles.targetScroll}
+        contentContainerStyle={styles.targetRow}
+        scrollEventThrottle={16}
+        onLayout={(event) => {
+          viewportWidthRef.current = event.nativeEvent.layout.width;
+          syncEdges();
+        }}
+        onContentSizeChange={(width) => {
+          contentWidthRef.current = width;
+          syncEdges();
+        }}
+        onScroll={(event) => {
+          const x = event.nativeEvent.contentOffset.x;
+          scrollXRef.current = x;
+          if (pendingScrollRef.current && Math.abs(x - pendingScrollRef.current.x) <= 1) {
+            pendingScrollRef.current = null;
+          }
+          viewportWidthRef.current = event.nativeEvent.layoutMeasurement.width;
+          contentWidthRef.current = event.nativeEvent.contentSize.width;
+          syncEdges();
+        }}
+      >
+        {targets.map((item) => {
+          const selected = item.projectId === target.projectId;
+          const foreground = selected ? theme.colors.accentForeground : theme.colors.foreground;
+          return (
+            <Pressable
+              key={item.projectId ?? "inbox"}
+              accessibilityRole="button"
+              accessibilityState={{ selected }}
+              accessibilityLabel={`Target ${item.label}`}
+              onPress={() => onSelectTarget(item.projectId)}
+              style={[
+                styles.targetChip,
+                {
+                  backgroundColor: selected ? theme.colors.accent : theme.colors.surface1,
+                  borderColor: selected ? theme.colors.accent : theme.colors.border,
+                },
+              ]}
+            >
+              <Icon
+                name={item.projectId === null ? "Inbox" : "FolderGit2"}
+                size={12}
+                color={selected ? foreground : theme.colors.foregroundMuted}
+              />
+              <Text
+                selectable={false}
+                style={[styles.targetChipText, { color: foreground }]}
+                numberOfLines={1}
+              >
+                {item.label}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </ScrollView>
+
+      {edges.overflows ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Scroll projects right"
+          disabled={!edges.canScrollRight}
+          hitSlop={4}
+          onPress={() => scrollStep(1)}
+          style={({ pressed }) => [
+            styles.targetScrollButton,
+            {
+              backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface1,
+              borderColor: theme.colors.border,
+              opacity: edges.canScrollRight ? 1 : 0.35,
+            },
+          ]}
+        >
+          <Icon name="ChevronRight" size={13} color={theme.colors.foregroundMuted} />
+        </Pressable>
+      ) : null}
+    </View>
+  );
+}
+
 /** The single add field. Shows the target picker only when `targets` is given. */
 function TodoComposer({
   theme,
@@ -1717,8 +1923,6 @@ function TodoComposer({
 }) {
   const [draft, setDraft] = useState("");
   const [focused, setFocused] = useState(false);
-  const targetScrollRef = useRef<NativeScrollView>(null);
-  useHorizontalMouseScroll(targetScrollRef);
   const hasDraft = normalizeTaskText(draft) !== "";
 
   // Clear right away (the add is optimistic) and keep the input editable, so
@@ -1743,43 +1947,12 @@ function TodoComposer({
     >
       <View style={[styles.composerDockInner, { paddingHorizontal: gutter }]}>
         {targets && onSelectTarget ? (
-          <ScrollView
-            ref={targetScrollRef}
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            keyboardShouldPersistTaps="handled"
-            contentContainerStyle={styles.targetRow}
-          >
-            {targets.map((item) => {
-              const selected = item.projectId === target.projectId;
-              const foreground = selected ? theme.colors.accentForeground : theme.colors.foreground;
-              return (
-                <Pressable
-                  key={item.projectId ?? "inbox"}
-                  accessibilityRole="button"
-                  accessibilityState={{ selected }}
-                  accessibilityLabel={`Target ${item.label}`}
-                  onPress={() => onSelectTarget(item.projectId)}
-                  style={[
-                    styles.targetChip,
-                    {
-                      backgroundColor: selected ? theme.colors.accent : theme.colors.surface1,
-                      borderColor: selected ? theme.colors.accent : theme.colors.border,
-                    },
-                  ]}
-                >
-                  <Icon
-                    name={item.projectId === null ? "Inbox" : "FolderGit2"}
-                    size={12}
-                    color={selected ? foreground : theme.colors.foregroundMuted}
-                  />
-                  <Text style={[styles.targetChipText, { color: foreground }]} numberOfLines={1}>
-                    {item.label}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </ScrollView>
+          <TargetPicker
+            theme={theme}
+            target={target}
+            targets={targets}
+            onSelectTarget={onSelectTarget}
+          />
         ) : null}
 
         <View
@@ -2642,18 +2815,43 @@ const styles = StyleSheet.create({
     fontWeight: "500",
   },
   composerDock: {
+    width: "100%",
+    minWidth: 0,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
   composerDockInner: {
     width: "100%",
     maxWidth: 720,
+    minWidth: 0,
     alignSelf: "center",
     gap: 8,
+  },
+  targetPickerRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    width: "100%",
+    minWidth: 0,
+  },
+  targetScroll: {
+    flex: 1,
+    minWidth: 0,
+    maxWidth: "100%",
+  },
+  targetScrollButton: {
+    width: 24,
+    height: 24,
+    borderRadius: 999,
+    borderWidth: StyleSheet.hairlineWidth,
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
   },
   targetRow: {
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
+    userSelect: "none",
   },
   targetChip: {
     flexDirection: "row",
@@ -2664,6 +2862,7 @@ const styles = StyleSheet.create({
     borderRadius: 999,
     borderWidth: StyleSheet.hairlineWidth,
     maxWidth: 200,
+    flexShrink: 0,
   },
   targetChipText: {
     fontSize: 12,

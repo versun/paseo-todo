@@ -62,14 +62,17 @@ const P = "p1";
 // keep exercising the RPC layer.
 const {
   computeDropTarget,
+  createHorizontalDragScroll,
   createLongPressDrag,
   DRAG_HOLD_MS,
   DRAG_SLOP_PX,
   DRAG_SUPPRESS_PRESS_MS,
   eventPoint,
+  HORIZONTAL_DRAG_SLOP_PX,
   moveInData,
   pathFor,
   visibleTodoFiles,
+  wheelDeltaToHorizontalPx,
 } = await import("../shared/todo");
 type TodoFile = import("../shared/todo").TodoFile;
 type TodoListData = import("../shared/todo").TodoListData;
@@ -386,6 +389,94 @@ describe("long-press drag gesture", () => {
       movedToInbox.projects[0].items.map((item) => [item.index, item.text]),
       [[0, "t0"]],
     );
+  });
+});
+
+describe("horizontal mouse scroll", () => {
+  test("wheelDeltaToHorizontalPx scales pixel, line, and page modes and ignores horizontal-dominant wheels", () => {
+    assert.equal(wheelDeltaToHorizontalPx({ deltaX: 0, deltaY: 40, deltaMode: 0 }, 500), 40);
+    assert.equal(wheelDeltaToHorizontalPx({ deltaX: 0, deltaY: -3, deltaMode: 1 }, 500), -48);
+    assert.equal(wheelDeltaToHorizontalPx({ deltaX: 0, deltaY: 1, deltaMode: 2 }, 420), 420);
+    assert.equal(wheelDeltaToHorizontalPx({ deltaX: 0, deltaY: -1, deltaMode: 2 }, 0), -1);
+    assert.equal(wheelDeltaToHorizontalPx({ deltaX: 20, deltaY: 10, deltaMode: 0 }, 500), null);
+    assert.equal(wheelDeltaToHorizontalPx({ deltaX: 10, deltaY: 10, deltaMode: 0 }, 500), null);
+    assert.equal(wheelDeltaToHorizontalPx({ deltaX: 0, deltaY: 0, deltaMode: 0 }, 500), null);
+    assert.equal(
+      wheelDeltaToHorizontalPx({ deltaX: 0, deltaY: 40, deltaMode: 0, ctrlKey: true }, 500),
+      null,
+    );
+  });
+
+  test("ignores non-overflowing scrollers and non-primary buttons without swallowing clicks", () => {
+    let scrolled = 0;
+    let scrollable = false;
+    const drag = createHorizontalDragScroll({
+      canScroll: () => scrollable,
+      scrollBy: (dx) => {
+        scrolled += dx;
+      },
+    });
+
+    assert.equal(drag.down({ button: 0, clientX: 100 }), false);
+    assert.equal(drag.move({ clientX: 150, buttons: 1 }), false);
+    drag.up();
+    assert.equal(scrolled, 0);
+    assert.equal(drag.shouldSuppressClick(), false);
+
+    scrollable = true;
+    assert.equal(drag.down({ button: 2, clientX: 100 }), false);
+    assert.equal(drag.move({ clientX: 150, buttons: 2 }), false);
+    drag.up();
+    assert.equal(scrolled, 0);
+    assert.equal(drag.shouldSuppressClick(), false);
+    drag.dispose();
+  });
+
+  test("reversing through the drag origin has no dead zone or jump and suppresses only one click", () => {
+    const deltas: number[] = [];
+    const drag = createHorizontalDragScroll({
+      canScroll: () => true,
+      scrollBy: (dx) => deltas.push(dx),
+    });
+
+    assert.equal(drag.down({ button: 0, clientX: 100 }), true);
+    // Movement within slop neither scrolls nor suppresses clicks.
+    assert.equal(drag.move({ clientX: 100 + HORIZONTAL_DRAG_SLOP_PX - 1, buttons: 1 }), false);
+    assert.deepEqual(deltas, []);
+
+    // Crossing slop scrolls by the full accumulated delta, then tracks 1:1
+    // even when reversing back through the starting clientX (100).
+    assert.equal(drag.move({ clientX: 110, buttons: 1 }), true);
+    assert.equal(drag.move({ clientX: 105, buttons: 1 }), true);
+    assert.equal(drag.move({ clientX: 100, buttons: 1 }), true);
+    assert.equal(drag.move({ clientX: 90, buttons: 1 }), true);
+    assert.deepEqual(deltas, [-10, 5, 5, 10]);
+
+    drag.up();
+    assert.equal(drag.shouldSuppressClick(), true);
+    // Consumed on the first click so a subsequent click passes through.
+    assert.equal(drag.shouldSuppressClick(), false);
+    drag.dispose();
+  });
+
+  test("ends drag when primary button was released off-window and clears stale click suppression", async () => {
+    const deltas: number[] = [];
+    const drag = createHorizontalDragScroll({
+      canScroll: () => true,
+      scrollBy: (dx) => deltas.push(dx),
+    });
+
+    drag.down({ button: 0, clientX: 100 });
+    assert.equal(drag.move({ clientX: 120, buttons: 1 }), true);
+    // Pointer returns with no buttons pressed (mouseup happened outside window).
+    assert.equal(drag.move({ clientX: 160, buttons: 0 }), false);
+    assert.equal(drag.move({ clientX: 200, buttons: 0 }), false);
+    assert.deepEqual(deltas, [-20]);
+
+    // Without a trailing click, suppression clears on the next tick.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(drag.shouldSuppressClick(), false);
+    drag.dispose();
   });
 });
 

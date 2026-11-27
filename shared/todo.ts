@@ -308,6 +308,120 @@ export function createLongPressDrag(callbacks: {
   };
 }
 
+export const HORIZONTAL_DRAG_SLOP_PX = 6;
+const WHEEL_LINE_HEIGHT_PX = 16;
+
+/**
+ * Convert a vertical-dominant mouse wheel event into a horizontal scroll delta
+ * in pixels. Returns `null` when horizontal scrolling is already dominant
+ * (trackpad swipes, shift+wheel), `ctrlKey` is held (pinch-to-zoom), or
+ * `deltaY` is 0 so native scrolling and zoom run untouched.
+ */
+export function wheelDeltaToHorizontalPx(
+  event: { deltaX: number; deltaY: number; deltaMode: number; ctrlKey?: boolean },
+  viewportWidth: number,
+): number | null {
+  if (event.ctrlKey || event.deltaY === 0 || Math.abs(event.deltaX) >= Math.abs(event.deltaY)) {
+    return null;
+  }
+  const scale =
+    event.deltaMode === 1
+      ? WHEEL_LINE_HEIGHT_PX
+      : event.deltaMode === 2
+        ? Math.max(viewportWidth, 1)
+        : 1;
+  return event.deltaY * scale;
+}
+
+/**
+ * Desktop-web mouse drag-to-scroll state machine for a horizontal scroller.
+ * Ignores presses when the scroller does not overflow, latches into drag mode
+ * once pointer movement crosses `slopPx` (preventing reversal dead zones),
+ * auto-ends if the primary button is released off-window, and suppresses only
+ * the single trailing click after an actual drag.
+ */
+export function createHorizontalDragScroll(
+  callbacks: {
+    canScroll(): boolean;
+    scrollBy(deltaX: number): void;
+  },
+  slopPx = HORIZONTAL_DRAG_SLOP_PX,
+) {
+  let active = false;
+  let hasDragged = false;
+  let lastX = 0;
+  let accumulated = 0;
+  let suppressClick = false;
+  let suppressTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const clearSuppressTimer = () => {
+    if (suppressTimer !== null) {
+      clearTimeout(suppressTimer);
+      suppressTimer = null;
+    }
+  };
+
+  const endDrag = () => {
+    if (!active) return;
+    active = false;
+    hasDragged = false;
+    if (suppressClick) {
+      clearSuppressTimer();
+      suppressTimer = setTimeout(() => {
+        suppressTimer = null;
+        suppressClick = false;
+      }, 0);
+    }
+  };
+
+  return {
+    down(event: { button: number; clientX: number }): boolean {
+      if (event.button !== 0 || !callbacks.canScroll()) return false;
+      clearSuppressTimer();
+      suppressClick = false;
+      active = true;
+      hasDragged = false;
+      lastX = event.clientX;
+      accumulated = 0;
+      return true;
+    },
+    move(event: { clientX: number; buttons?: number }): boolean {
+      if (!active) return false;
+      if (typeof event.buttons === "number" && (event.buttons & 1) === 0) {
+        endDrag();
+        return false;
+      }
+      const delta = event.clientX - lastX;
+      lastX = event.clientX;
+      if (hasDragged) {
+        if (delta !== 0) callbacks.scrollBy(-delta);
+        return true;
+      }
+      accumulated += delta;
+      if (Math.abs(accumulated) < slopPx) return false;
+      hasDragged = true;
+      suppressClick = true;
+      callbacks.scrollBy(-accumulated);
+      return true;
+    },
+    up() {
+      endDrag();
+    },
+    shouldSuppressClick(): boolean {
+      if (!suppressClick) return false;
+      suppressClick = false;
+      clearSuppressTimer();
+      return true;
+    },
+    dispose() {
+      active = false;
+      hasDragged = false;
+      suppressClick = false;
+      clearSuppressTimer();
+    },
+  };
+}
+
 export const listTodos = defineRpc({
   name: "todo.list",
   input: z.object({}),
