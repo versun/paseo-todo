@@ -35,6 +35,7 @@ import {
   StyleSheet,
   Text,
   View,
+  type ScrollView as NativeScrollView,
   type StyleProp,
   type TextInput as NativeTextInput,
   type ViewStyle,
@@ -109,6 +110,98 @@ export function refreshTodoPills() {
 }
 
 type PaseoApi = PluginClientContext["paseo"];
+
+/* Minimal DOM shapes (the tsconfig has no DOM lib): just what the web-only
+ * mouse-scroll fix touches. */
+type DomMouseEvent = {
+  button: number;
+  clientX: number;
+  stopPropagation(): void;
+  preventDefault(): void;
+};
+type DomWheelEvent = DomMouseEvent & { deltaX: number; deltaY: number; deltaMode: number };
+type DomListenerTarget = {
+  addEventListener(type: string, listener: (event: never) => void, options?: unknown): void;
+  removeEventListener(type: string, listener: (event: never) => void, options?: unknown): void;
+};
+type DomScroller = DomListenerTarget & { scrollLeft: number };
+
+/**
+ * Desktop-web horizontal scrolling for a horizontal ScrollView. React Native
+ * Web scrollers only scroll natively for touch drags, trackpad deltaX and
+ * shift+wheel: a plain mouse has no way to scroll (the indicator is hidden),
+ * so the target-picker pills overflowed without any reachable content. This
+ * hook adds wheel translation (vertical wheel → horizontal scroll) and mouse
+ * drag-to-scroll with click suppression past a slop. No-op off the DOM web.
+ */
+function useHorizontalMouseScroll(ref: { current: NativeScrollView | null }) {
+  useEffect(() => {
+    const doc = (globalThis as { document?: DomListenerTarget }).document;
+    if (!doc) return;
+    const node = ref.current as unknown as {
+      getScrollableNode?: () => unknown;
+    } | null;
+    const element = node?.getScrollableNode?.() as DomScroller | undefined;
+    if (!element || typeof element.addEventListener !== "function") return;
+
+    const onWheel = (event: DomWheelEvent) => {
+      // Trackpads report the horizontal axis natively; translate only a
+      // vertical-dominant wheel. deltaX is left to the browser's own scrolling.
+      if (Math.abs(event.deltaX) >= Math.abs(event.deltaY)) return;
+      const scale = event.deltaMode === 1 ? 16 : 1;
+      event.preventDefault();
+      element.scrollLeft += event.deltaY * scale;
+    };
+
+    const SLOP_PX = 6;
+    let dragging = false;
+    let lastX = 0;
+    let moved = 0;
+    let suppressClick = false;
+    const onMouseDown = (event: DomMouseEvent) => {
+      if (event.button !== 0) return;
+      dragging = true;
+      lastX = event.clientX;
+      moved = 0;
+    };
+    const onMouseMove = (event: DomMouseEvent) => {
+      if (!dragging) return;
+      const delta = event.clientX - lastX;
+      lastX = event.clientX;
+      const previous = moved;
+      moved += delta;
+      if (Math.abs(moved) < SLOP_PX) return;
+      suppressClick = true;
+      // Skipping the sub-slop remainder would add a jump at the moment the
+      // slop is crossed; scroll it along on the crossing move only.
+      const scrollDelta = Math.abs(previous) < SLOP_PX ? moved : delta;
+      element.scrollLeft -= scrollDelta;
+    };
+    const onMouseUp = () => {
+      dragging = false;
+      // The click fires right after mouseup, before the timeout.
+      if (suppressClick) setTimeout(() => (suppressClick = false), 0);
+    };
+    const onClickCapture = (event: DomMouseEvent) => {
+      if (!suppressClick) return;
+      event.stopPropagation();
+      event.preventDefault();
+    };
+
+    element.addEventListener("wheel", onWheel as never, { passive: false });
+    element.addEventListener("mousedown", onMouseDown as never);
+    doc.addEventListener("mousemove", onMouseMove as never);
+    doc.addEventListener("mouseup", onMouseUp as never);
+    element.addEventListener("click", onClickCapture as never, true);
+    return () => {
+      element.removeEventListener("wheel", onWheel as never);
+      element.removeEventListener("mousedown", onMouseDown as never);
+      doc.removeEventListener("mousemove", onMouseMove as never);
+      doc.removeEventListener("mouseup", onMouseUp as never);
+      element.removeEventListener("click", onClickCapture as never, true);
+    };
+  }, [ref]);
+}
 
 type WorkspaceDirEntry = WorkspaceRef & { archivingAt: string | null };
 
@@ -1624,6 +1717,8 @@ function TodoComposer({
 }) {
   const [draft, setDraft] = useState("");
   const [focused, setFocused] = useState(false);
+  const targetScrollRef = useRef<NativeScrollView>(null);
+  useHorizontalMouseScroll(targetScrollRef);
   const hasDraft = normalizeTaskText(draft) !== "";
 
   // Clear right away (the add is optimistic) and keep the input editable, so
@@ -1649,6 +1744,7 @@ function TodoComposer({
       <View style={[styles.composerDockInner, { paddingHorizontal: gutter }]}>
         {targets && onSelectTarget ? (
           <ScrollView
+            ref={targetScrollRef}
             horizontal
             showsHorizontalScrollIndicator={false}
             keyboardShouldPersistTaps="handled"
