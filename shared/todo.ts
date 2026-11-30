@@ -142,6 +142,158 @@ export function moveInData(
   });
 }
 
+/**
+ * A due reminder is a `!YYYY-MM-DD[ HH:mm]` token inside the task text.
+ * Everything in the task line after the token is part of it only when it is
+ * whitespace, so `!2026-12-05 09:00` parses but `write !2026-12-05!` does not
+ * swallow the trailing exclamation mark. Date-only reminders fire at 09:00.
+ * All times are local wall time of whoever parses (daemon for notifications,
+ * client for display).
+ */
+const REMINDER_TOKEN =
+  /(^|\s)!(\d{4})-(\d{2})-(\d{2})(?:(\s|T)(\d{1,2}):(\d{2}))?(?=\s|$)/;
+
+/** The hour a date-only reminder fires at. */
+export const REMINDER_DATE_ONLY_HOUR = 9;
+
+export type TaskReminder = {
+  /** Epoch milliseconds of the due moment in local time. */
+  dueAt: number;
+  /** True when the task only carried a date; the time defaults to 09:00. */
+  dateOnly: boolean;
+  /** The matched token as written, e.g. `!2026-12-05 09:00`. */
+  token: string;
+};
+
+/** Parse the first reminder token in a task text, or `null`. Strictly validates the calendar date. */
+export function parseReminder(text: string): TaskReminder | null {
+  const match = REMINDER_TOKEN.exec(text);
+  if (!match) return null;
+  const [, , year, month, day, , hour, minute] = match;
+  const y = Number(year);
+  const mo = Number(month);
+  const d = Number(day);
+  const h = hour === undefined ? REMINDER_DATE_ONLY_HOUR : Number(hour);
+  const mi = minute === undefined ? 0 : Number(minute);
+  if (h > 23 || mi > 59) return null;
+  if (hour === undefined) {
+    // `!2026-12-05 9:x` and friends: the regex falls back to a date-only match
+    // when the time is malformed, which would silently fire at 09:00. Treat a
+    // time-shaped remainder as a broken token instead.
+    const rest = text.slice(match.index + match[0].length);
+    if (/^\s+\d{1,2}:/.test(rest)) return null;
+  }
+  const due = new Date(y, mo - 1, d, h, mi, 0, 0);
+  // Reject impossible dates (Feb 30) that Date would silently roll over.
+  if (
+    due.getFullYear() !== y ||
+    due.getMonth() !== mo - 1 ||
+    due.getDate() !== d ||
+    due.getHours() !== h ||
+    due.getMinutes() !== mi
+  ) {
+    return null;
+  }
+  return { dueAt: due.getTime(), dateOnly: hour === undefined, token: match[0].trim() };
+}
+
+/** The task text with every reminder token removed and whitespace re-collapsed. */
+export function stripReminder(text: string): string {
+  return text
+    .replace(
+      new RegExp(REMINDER_TOKEN.source, "g"),
+      (match, leading: string) => (leading ? " " : ""),
+    )
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
+
+function pad2(value: number): string {
+  return String(value).padStart(2, "0");
+}
+
+/** The canonical `!YYYY-MM-DD HH:mm` token for a due moment. */
+export function formatReminderToken(dueAt: number): string {
+  const due = new Date(dueAt);
+  return `!${due.getFullYear()}-${pad2(due.getMonth() + 1)}-${pad2(due.getDate())} ${pad2(due.getHours())}:${pad2(due.getMinutes())}`;
+}
+
+/**
+ * Replace the task's reminder token with one for `dueAt`, or remove it when
+ * `dueAt` is `null`. Tasks without a token get the new one appended.
+ */
+export function setTaskReminder(text: string, dueAt: number | null): string {
+  const bare = stripReminder(text);
+  if (dueAt === null) return bare;
+  return bare ? `${bare} ${formatReminderToken(dueAt)}` : formatReminderToken(dueAt);
+}
+
+/** `YYYY-MM-DD HH:mm` in local time, e.g. for custom reminder input hints. */
+export function formatReminderInput(dueAt: number): string {
+  const due = new Date(dueAt);
+  return `${due.getFullYear()}-${pad2(due.getMonth() + 1)}-${pad2(due.getDate())} ${pad2(due.getHours())}:${pad2(due.getMinutes())}`;
+}
+
+/** A moment on the local calendar. `hour`/`minute` default to the date-only reminder time. */
+export function localDueAt(
+  year: number,
+  month: number,
+  day: number,
+  hour = REMINDER_DATE_ONLY_HOUR,
+  minute = 0,
+): number {
+  return new Date(year, month - 1, day, hour, minute, 0, 0).getTime();
+}
+
+/** Parse custom user input (`YYYY-MM-DD[ HH:mm]`, `T` allowed). Returns the due moment or `null`. */
+export function parseReminderInput(input: string): number | null {
+  const match = /^(\d{4})-(\d{2})-(\d{2})(?:(\s|T)(\d{1,2}):(\d{2}))?$/.exec(input.trim());
+  if (!match) return null;
+  const [, year, month, day, , hour, minute] = match;
+  const h = hour === undefined ? REMINDER_DATE_ONLY_HOUR : Number(hour);
+  const mi = minute === undefined ? 0 : Number(minute);
+  if (h > 23 || mi > 59) return null;
+  const due = localDueAt(Number(year), Number(month), Number(day), h, mi);
+  const check = new Date(due);
+  if (
+    check.getFullYear() !== Number(year) ||
+    check.getMonth() !== Number(month) - 1 ||
+    check.getDate() !== Number(day)
+  ) {
+    return null;
+  }
+  return due;
+}
+
+/**
+ * Compact label for a reminder chip: `HH:mm` when due today, otherwise
+ * `M-D HH:mm` (plus the year when it differs). Callers color urgency; this
+ * only shapes the text.
+ */
+export function formatReminderLabel(dueAt: number, now: number): string {
+  const due = new Date(dueAt);
+  const today = new Date(now);
+  const sameDay =
+    due.getFullYear() === today.getFullYear() &&
+    due.getMonth() === today.getMonth() &&
+    due.getDate() === today.getDate();
+  const time = `${pad2(due.getHours())}:${pad2(due.getMinutes())}`;
+  if (sameDay) return time;
+  const date =
+    due.getFullYear() === today.getFullYear()
+      ? `${due.getMonth() + 1}-${due.getDate()}`
+      : `${due.getFullYear()}-${due.getMonth() + 1}-${due.getDate()}`;
+  return `${date} ${time}`;
+}
+
+export type ReminderUrgency = "overdue" | "soon" | "future";
+
+/** Chip urgency: already due, due within `soonMs` (default 24h), or later. Done tasks never use this. */
+export function reminderUrgency(dueAt: number, now: number, soonMs = 24 * 60 * 60 * 1000): ReminderUrgency {
+  if (dueAt <= now) return "overdue";
+  return dueAt - now <= soonMs ? "soon" : "future";
+}
+
 export const DRAG_HOLD_MS = 250;
 export const DRAG_SLOP_PX = 10;
 export const DRAG_SUPPRESS_PRESS_MS = 50;

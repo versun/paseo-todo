@@ -20,11 +20,13 @@ import {
 } from "../shared/todo";
 
 type PaseoApi = PluginHandlerContext["paseo"];
+export type PaseoApiType = PaseoApi;
 type Project = Awaited<ReturnType<PaseoApi["projects"]["list"]>>["projects"][number];
 
 const HOME_DIR = resolve(homedir());
 const INBOX_FILE = join(HOME_DIR, "TODO.md");
 const PASEO_HOME = join(HOME_DIR, ".paseo");
+export { PASEO_HOME };
 const CHECKBOX = /^(\s*[-*+]\s+\[)([ xX])(\]\s+)(.*?)$/;
 const WORKSPACE_LINK = /^\[([^\]]*)\]\(paseo:workspace:([^\s)]+)\)$/;
 const STALE_TASK = "This task changed on disk. Refresh and try again.";
@@ -62,7 +64,7 @@ function canonicalHomeDirs() {
   return homeDirs;
 }
 
-async function readText(path: string): Promise<string> {
+export async function readText(path: string): Promise<string> {
   try {
     return await readFile(path, "utf8");
   } catch (error) {
@@ -178,7 +180,7 @@ function formatWorkspaceLink(workspaceId: string, workspaceLabel?: string | null
   return `[${label}](paseo:workspace:${id})`;
 }
 
-function parseItems(source: string): TodoItem[] {
+export function parseItems(source: string): TodoItem[] {
   const items: TodoItem[] = [];
   const lines = splitLines(source);
   for (let i = 0; i < lines.length; i++) {
@@ -253,6 +255,46 @@ function projectLabel(project: Project): string {
   return project.projectCustomName ?? project.projectDisplayName;
 }
 
+export type TodoTarget = { projectId: string; label: string; path: string };
+
+/**
+ * Every physical TODO.md the plugin cares about: the inbox plus one per valid
+ * project (unsorted). Projects rooted at `~`/`~/.paseo` or without a root are
+ * excluded; home-rooted ones are reported in `homeProjectIds` so callers can
+ * alias them to the inbox. Shared by the list handler and the reminder scanner.
+ */
+export async function resolveTodoTargets(paseo: PaseoApi): Promise<{
+  inboxPath: string;
+  projects: TodoTarget[];
+  homeProjectIds: string[];
+}> {
+  const { projects } = await withTimeout(
+    paseo.projects.list(),
+    PROJECTS_TIMEOUT_MS,
+    "Timed out listing projects",
+  );
+  const { home, paseo: paseoHome } = await canonicalHomeDirs();
+  const classified = await Promise.all(
+    projects.map(async (project) => ({
+      project,
+      canonical: project.projectRootPath ? await canonicalDir(project.projectRootPath) : "",
+    })),
+  );
+  return {
+    inboxPath: INBOX_FILE,
+    projects: classified
+      .filter(({ canonical }) => canonical !== "" && canonical !== home && canonical !== paseoHome)
+      .map(({ project }) => ({
+        projectId: project.projectId,
+        label: projectLabel(project),
+        path: join(project.projectRootPath, "TODO.md"),
+      })),
+    homeProjectIds: classified
+      .filter(({ canonical }) => canonical === home)
+      .map(({ project }) => project.projectId),
+  };
+}
+
 async function resolvePath(paseo: PaseoApi, projectId: string | null): Promise<string> {
   if (!projectId) return INBOX_FILE;
   // Bounded so a hung daemon call cannot stall the mutation queue forever.
@@ -306,8 +348,8 @@ export async function listTodosHandler(
   _input: RpcInput<typeof listTodos>,
   { paseo }: PluginHandlerContext,
 ) {
-  const [{ projects }, { entries }] = await Promise.all([
-    withTimeout(paseo.projects.list(), PROJECTS_TIMEOUT_MS, "Timed out listing projects"),
+  const [targets, { entries }] = await Promise.all([
+    resolveTodoTargets(paseo),
     withTimeout(paseo.workspaces.list(), PROJECTS_TIMEOUT_MS, "Timed out listing workspaces"),
   ]);
 
@@ -350,41 +392,22 @@ export async function listTodosHandler(
     return pending;
   };
 
-  const { home, paseo: paseoHome } = await canonicalHomeDirs();
-  const classified = await Promise.all(
-    projects.map(async (project) => {
-      const canonical = project.projectRootPath
-        ? await canonicalDir(project.projectRootPath)
-        : "";
-      return { project, canonical };
-    }),
-  );
-  const valid = classified.filter(
-    ({ canonical }) => canonical !== "" && canonical !== home && canonical !== paseoHome,
-  );
-  const homeProjectIds = classified
-    .filter(({ canonical }) => canonical === home)
-    .map(({ project }) => project.projectId);
-
-  const validProjects = valid
-    .map(({ project }) => project)
-    .sort((a, b) => {
-      const aActive = activeWorkspaceByProject.has(a.projectId) ? 0 : 1;
-      const bActive = activeWorkspaceByProject.has(b.projectId) ? 0 : 1;
-      return aActive - bActive || projectLabel(a).localeCompare(projectLabel(b));
-    });
+  const validProjects = [...targets.projects].sort((a, b) => {
+    const aActive = activeWorkspaceByProject.has(a.projectId) ? 0 : 1;
+    const bActive = activeWorkspaceByProject.has(b.projectId) ? 0 : 1;
+    return aActive - bActive || a.label.localeCompare(b.label);
+  });
 
   const [inboxLoad, projectFiles] = await Promise.all([
     loadItems(INBOX_FILE),
     Promise.all(
-      validProjects.map(async (project) => {
-        const path = join(project.projectRootPath, "TODO.md");
-        const loaded = await loadItems(path);
+      validProjects.map(async (target) => {
+        const loaded = await loadItems(target.path);
         return {
-          projectId: project.projectId,
-          workspaceId: activeWorkspaceByProject.get(project.projectId) ?? null,
-          label: projectLabel(project),
-          path,
+          projectId: target.projectId,
+          workspaceId: activeWorkspaceByProject.get(target.projectId) ?? null,
+          label: target.label,
+          path: target.path,
           items: loaded.items,
           error: loaded.error,
         };
@@ -402,7 +425,7 @@ export async function listTodosHandler(
       error: inboxLoad.error,
     },
     projects: projectFiles,
-    homeProjectIds,
+    homeProjectIds: targets.homeProjectIds,
   };
 }
 

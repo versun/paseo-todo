@@ -1131,3 +1131,219 @@ describe("workspace link", () => {
   });
 });
 
+
+const {
+  formatReminderInput,
+  formatReminderLabel,
+  formatReminderToken,
+  parseReminder,
+  parseReminderInput,
+  reminderUrgency,
+  setTaskReminder,
+  stripReminder,
+} = await import("../shared/todo");
+
+describe("reminder token parsing", () => {
+  test("parses datetime and date-only tokens, date-only fires at 09:00", () => {
+    const withTime = parseReminder("write report !2026-12-05 09:30");
+    assert.ok(withTime);
+    assert.equal(withTime.dateOnly, false);
+    assert.equal(withTime.token, "!2026-12-05 09:30");
+    const due = new Date(withTime.dueAt);
+    assert.equal(due.getFullYear(), 2026);
+    assert.equal(due.getMonth(), 11);
+    assert.equal(due.getDate(), 5);
+    assert.equal(due.getHours(), 9);
+    assert.equal(due.getMinutes(), 30);
+
+    const dateOnly = parseReminder("write report !2026-12-05");
+    assert.ok(dateOnly);
+    assert.equal(dateOnly.dateOnly, true);
+    assert.equal(new Date(dateOnly.dueAt).getHours(), 9);
+    assert.equal(new Date(dateOnly.dueAt).getMinutes(), 0);
+  });
+
+  test("accepts T separator and mid-text placement, rejects non-word-boundary fakes", () => {
+    assert.ok(parseReminder("task !2026-12-05T09:00"));
+    assert.ok(parseReminder("!2026-12-05 leading token"));
+    assert.equal(parseReminder("write!2026-12-05"), null);
+    assert.equal(parseReminder("no token at all"), null);
+    assert.equal(parseReminder("!2026-12-0"), null);
+  });
+
+  test("rejects impossible dates and times instead of rolling over", () => {
+    assert.equal(parseReminder("x !2026-02-30 09:00"), null);
+    assert.equal(parseReminder("x !2026-13-01 09:00"), null);
+    assert.equal(parseReminder("x !2026-12-05 24:00"), null);
+    assert.equal(parseReminder("x !2026-12-05 09:60"), null);
+    // Not a token: the trailing digit makes the minute three digits.
+    assert.equal(parseReminder("x !2026-12-05 09:001"), null);
+  });
+
+  test("stripReminder removes tokens and collapses whitespace", () => {
+    assert.equal(stripReminder("write report !2026-12-05 09:30"), "write report");
+    assert.equal(stripReminder("!2026-12-05 leading"), "leading");
+    assert.equal(stripReminder("a !2026-12-05 b !2027-01-01 10:00 c"), "a b c");
+    assert.equal(stripReminder("plain task"), "plain task");
+  });
+
+  test("setTaskReminder appends, replaces, and clears", () => {
+    const bare = setTaskReminder("write report", Date.parse("2026-12-05T09:00:00"));
+    assert.equal(bare, `write report ${formatReminderToken(Date.parse("2026-12-05T09:00:00"))}`);
+    const replaced = setTaskReminder("write report !2020-01-01 08:00", Date.parse("2026-12-05T09:00:00"));
+    assert.equal(replaced, bare);
+    assert.equal(setTaskReminder("write report !2020-01-01 08:00", null), "write report");
+    // Round trip: the token setTaskReminder writes parses back to the same minute.
+    const roundTrip = parseReminder(bare);
+    assert.ok(roundTrip);
+    assert.equal(roundTrip.dueAt, Date.parse("2026-12-05T09:00:00"));
+  });
+
+  test("parseReminderInput accepts date and datetime, rejects garbage", () => {
+    assert.equal(parseReminderInput("2026-12-05 09:30"), Date.parse("2026-12-05T09:30:00"));
+    assert.equal(parseReminderInput("2026-12-05"), Date.parse("2026-12-05T09:00:00"));
+    assert.equal(parseReminderInput("2026-12-05T09:30"), Date.parse("2026-12-05T09:30:00"));
+    assert.equal(parseReminderInput("tomorrow"), null);
+    assert.equal(parseReminderInput("2026-02-30"), null);
+    assert.equal(parseReminderInput(""), null);
+    assert.equal(formatReminderInput(Date.parse("2026-12-05T09:30:00")), "2026-12-05 09:30");
+  });
+
+  test("formatReminderLabel shortens today, dates other days", () => {
+    const todayNine = Date.parse("2026-12-05T09:00:00");
+    const sameDayNoon = Date.parse("2026-12-05T12:00:00");
+    assert.equal(formatReminderLabel(todayNine, sameDayNoon), "09:00");
+    const nextDay = Date.parse("2026-12-06T09:00:00");
+    assert.equal(formatReminderLabel(nextDay, sameDayNoon), "12-6 09:00");
+    const nextYear = Date.parse("2027-01-01T09:00:00");
+    assert.equal(formatReminderLabel(nextYear, sameDayNoon), "2027-1-1 09:00");
+  });
+
+  test("reminderUrgency buckets overdue, soon, and future", () => {
+    const now = Date.parse("2026-12-05T09:00:00");
+    assert.equal(reminderUrgency(now - 1, now), "overdue");
+    assert.equal(reminderUrgency(now, now), "overdue");
+    assert.equal(reminderUrgency(now + 60_000, now), "soon");
+    assert.equal(reminderUrgency(now + 24 * 60 * 60 * 1000, now), "soon");
+    assert.equal(reminderUrgency(now + 24 * 60 * 60 * 1000 + 1, now), "future");
+  });
+});
+
+const reminders = await import("../server/reminders");
+
+describe("reminder scanning", () => {
+  const SCAN_HOME = mkdtempSync(join(SANDBOX, "scan-"));
+  const scanStatePath = join(SCAN_HOME, "state", "reminders.json");
+  const NOW = Date.parse("2026-12-05T09:00:00");
+
+  const fileWith = (label: string, path: string, ...texts: string[]) => ({
+    label,
+    path,
+    items: server.parseItems(texts.map((text) => `- [ ] ${text}`).join("\n") + "\n"),
+  });
+
+  test("scanReminderCandidates fires due open tasks, skips done, future, fired, and duplicates", () => {
+    const key = reminders.reminderKey("/a/TODO.md", Date.parse("2026-12-05T08:00:00"), "past !2026-12-05 08:00");
+    const scan = reminders.scanReminderCandidates(
+      [
+        fileWith("Inbox", "/a/TODO.md",
+          "past !2026-12-05 08:00", // due 1h ago → fire
+          "past !2026-12-05 08:00", // exact duplicate → covered by the first
+          "future !2026-12-06 09:00", // not yet
+          "ancient !2026-12-01 09:00", // beyond the 24h grace → expired
+        ),
+        { label: "P", path: "/b/TODO.md", items: server.parseItems("- [x] done !2026-12-05 08:00\n") },
+      ],
+      { [key]: NOW - 60_000 },
+      NOW,
+    );
+    // The one fired-key entry matches the first duplicate, so nothing fires.
+    assert.equal(scan.fire.length, 0);
+    assert.equal(scan.expired.length, 1);
+    assert.equal(scan.expired[0].title, "ancient");
+
+    const fresh = reminders.scanReminderCandidates(
+      [fileWith("Inbox", "/a/TODO.md", "past !2026-12-05 08:00", "past !2026-12-05 08:00")],
+      {},
+      NOW,
+    );
+    assert.equal(fresh.fire.length, 1);
+    assert.equal(fresh.fire[0].title, "past");
+  });
+
+  test("runReminderScan sends, persists state, and does not refire", async () => {
+    rmSync(scanStatePath, { force: true });
+    const sent: string[] = [];
+    const files = [fileWith("Inbox", "/a/TODO.md", "ping !2026-12-05 08:30")];
+    const send = async (candidate: { title: string }) => {
+      sent.push(candidate.title);
+      return true;
+    };
+    const first = await reminders.runReminderScan({ files, statePath: scanStatePath, now: NOW, send });
+    assert.equal(first.fired, 1);
+    assert.deepEqual(sent, ["ping"]);
+    assert.ok(existsSync(scanStatePath));
+
+    // A second pass with the same files must not notify again.
+    const second = await reminders.runReminderScan({ files, statePath: scanStatePath, now: NOW + 60_000, send });
+    assert.equal(second.fired, 0);
+    assert.equal(sent.length, 1);
+  });
+
+  test("rate-limited sends retry on the next pass instead of being marked fired", async () => {
+    rmSync(scanStatePath, { force: true });
+    const files = [fileWith("Inbox", "/a/TODO.md", "ping !2026-12-05 08:30")];
+    let calls = 0;
+    const flaky = async () => {
+      calls += 1;
+      return calls > 1; // first pass fails, second succeeds
+    };
+    const first = await reminders.runReminderScan({ files, statePath: scanStatePath, now: NOW, send: flaky });
+    assert.equal(first.fired, 0);
+    const second = await reminders.runReminderScan({ files, statePath: scanStatePath, now: NOW + 30_000, send: flaky });
+    assert.equal(second.fired, 1);
+    assert.equal(calls, 2);
+  });
+
+  test("expired reminders are silenced once, and edited text re-arms as a new reminder", async () => {
+    rmSync(scanStatePath, { force: true });
+    const sent: string[] = [];
+    const send = async (candidate: { title: string }) => {
+      sent.push(candidate.title);
+      return true;
+    };
+    const old = [fileWith("Inbox", "/a/TODO.md", "old !2026-11-01 09:00")];
+    const first = await reminders.runReminderScan({ files: old, statePath: scanStatePath, now: NOW, send });
+    assert.equal(first.fired, 0);
+    assert.equal(first.expired, 1);
+    const again = await reminders.runReminderScan({ files: old, statePath: scanStatePath, now: NOW + 60_000, send });
+    assert.equal(again.expired, 0);
+    assert.equal(sent.length, 0);
+
+    // The user edits the task text: new key, back inside the grace window → fires.
+    const edited = [fileWith("Inbox", "/a/TODO.md", "old v2 !2026-12-05 08:00")];
+    const third = await reminders.runReminderScan({ files: edited, statePath: scanStatePath, now: NOW + 60_000, send });
+    assert.equal(third.fired, 1);
+    assert.deepEqual(sent, ["old v2"]);
+  });
+
+  test("state survives corruption and prunes entries past retention", async () => {
+    mkdirSync(join(SCAN_HOME, "state"), { recursive: true });
+    writeFileSync(scanStatePath, "not json", "utf8");
+    const state = await reminders.loadReminderState(scanStatePath);
+    assert.deepEqual(state, { version: 1, fired: {} });
+
+    state.fired["ancient"] = NOW - 31 * 24 * 60 * 60 * 1000;
+    state.fired["recent"] = NOW - 60_000;
+    assert.equal(reminders.pruneReminderState(state, NOW), true);
+    assert.deepEqual(Object.keys(state.fired), ["recent"]);
+  });
+
+  test("notificationKey stays within the 128-char limit and is stable", () => {
+    const long = reminders.reminderKey("/very/long/path/TODO.md", NOW, "x".repeat(500));
+    const key = reminders.notificationKey(long);
+    assert.ok(key.length <= 128);
+    assert.equal(key, reminders.notificationKey(long));
+    assert.notEqual(key, reminders.notificationKey(`${long}changed`));
+  });
+});

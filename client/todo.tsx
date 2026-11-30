@@ -47,15 +47,23 @@ import {
   createLongPressDrag,
   editTodo,
   eventPoint,
+  formatReminderInput,
+  formatReminderLabel,
   linkTodo,
   listTodos,
+  localDueAt,
   messageOf,
   moveInData,
   moveTodo,
   normalizeNoteText,
   normalizeTaskText,
   noteTodo,
+  parseReminder,
+  parseReminderInput,
   removeTodo,
+  reminderUrgency,
+  setTaskReminder,
+  stripReminder,
   toggleTodo,
   updateFile,
   visibleTodoFiles,
@@ -373,6 +381,16 @@ function useLatest<T>(value: T) {
   const ref = useRef(value);
   ref.current = value;
   return ref;
+}
+
+/** A minute-granularity clock for reminder chips; colors/labels re-resolve as time passes. */
+function useNow(intervalMs = 30_000): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), intervalMs);
+    return () => clearInterval(timer);
+  }, [intervalMs]);
+  return now;
 }
 
 /** Polling pauses while a mutation is in flight so a poll cannot revert an optimistic edit. */
@@ -811,7 +829,7 @@ function TodoDragProvider({
                     },
                   ]}
                 >
-                  {drag.item.text}
+                  {stripReminder(drag.item.text) || drag.item.text}
                 </Text>
               </Animated.View>
             ) : null}
@@ -930,6 +948,22 @@ function TodoRow({
       onOpenWorkspace &&
       !boundWorkspaceArchived,
   );
+  const now = useNow();
+  const reminder = useMemo(() => parseReminder(item.text), [item.text]);
+  const displayText = useMemo(
+    () => (reminder ? stripReminder(item.text) : item.text),
+    [item.text, reminder],
+  );
+
+  /** Commit any in-flight title edit first, then rewrite the reminder token in one edit. */
+  const applyReminder = (dueAt: number | null) => {
+    const base = commit();
+    const next = setTaskReminder(base, dueAt);
+    if (next === base) return;
+    currentText.current = next;
+    setDraft(next);
+    onEdit(base, next);
+  };
 
   useLayoutEffect(() => {
     if (!registerZone) return;
@@ -1186,9 +1220,12 @@ function TodoRow({
                     },
                   ]}
                 >
-                  {item.text}
+                  {displayText}
                 </Text>
               </Pressable>
+              {reminder ? (
+                <ReminderChip theme={theme} dueAt={reminder.dueAt} done={item.done} now={now} />
+              ) : null}
               {item.note ? (
                 <Pressable
                   accessibilityRole="button"
@@ -1336,6 +1373,7 @@ function TodoRow({
               },
             ]}
           />
+          <ReminderEditor theme={theme} dueAt={reminder?.dueAt ?? null} onSetReminder={applyReminder} />
           <View pointerEvents="box-none" style={styles.noteActions}>
             {boundWorkspaceId && boundWorkspaceLabel ? (
               canOpenBoundWorkspace ? (
@@ -1687,6 +1725,216 @@ function TodoSection({
           ) : null}
         </View>
       )}
+    </View>
+  );
+}
+
+/** Clock chip shown under a task title when it carries a `!YYYY-MM-DD HH:mm` token. */
+function ReminderChip({
+  theme,
+  dueAt,
+  done,
+  now,
+}: {
+  theme: TodoTheme;
+  dueAt: number;
+  done: boolean;
+  now: number;
+}) {
+  const urgency = reminderUrgency(dueAt, now);
+  const color = done
+    ? theme.colors.foregroundMuted
+    : urgency === "overdue"
+      ? theme.colors.statusDanger
+      : urgency === "soon"
+        ? theme.colors.statusWarning
+        : theme.colors.foregroundMuted;
+  return (
+    <View
+      accessibilityLabel={`Reminder due ${formatReminderLabel(dueAt, now)}`}
+      style={styles.itemReminder}
+    >
+      <Icon name="AlarmClock" size={11} color={color} />
+      <Text selectable={false} style={[styles.itemReminderText, { color }]}>
+        {formatReminderLabel(dueAt, now)}
+      </Text>
+    </View>
+  );
+}
+
+/**
+ * The reminder row of the expanded detail panel. Presets cover the common
+ * cases (later today, tonight, tomorrow morning, next Monday); "Custom…"
+ * accepts `YYYY-MM-DD[ HH:mm]` in local time. Setting or clearing rewrites
+ * the task text through the normal edit mutation.
+ */
+function ReminderEditor({
+  theme,
+  dueAt,
+  onSetReminder,
+}: {
+  theme: TodoTheme;
+  dueAt: number | null;
+  onSetReminder: (dueAt: number | null) => void;
+}) {
+  const now = useNow();
+  const [customOpen, setCustomOpen] = useState(false);
+  const [customDraft, setCustomDraft] = useState("");
+  const [customInvalid, setCustomInvalid] = useState(false);
+  const customInputRef = useRef<NativeTextInput>(null);
+
+  const presets = useMemo(() => {
+    const at = (hour: number, minute = 0, daysAhead = 0) => {
+      const base = new Date(now + daysAhead * 24 * 60 * 60 * 1000);
+      return localDueAt(base.getFullYear(), base.getMonth() + 1, base.getDate(), hour, minute);
+    };
+    const inOneHour = now + 60 * 60 * 1000;
+    const options = [{ label: "In 1 hour", dueAt: inOneHour }];
+    const tonight = at(18);
+    if (tonight - now > 30 * 60 * 1000) options.push({ label: "Tonight 18:00", dueAt: tonight });
+    options.push({ label: "Tomorrow 09:00", dueAt: at(9, 0, 1) });
+    const monday = new Date(now);
+    monday.setDate(monday.getDate() + ((8 - monday.getDay()) % 7 || 7));
+    options.push({
+      label: "Mon 09:00",
+      dueAt: localDueAt(monday.getFullYear(), monday.getMonth() + 1, monday.getDate(), 9),
+    });
+    return options;
+  }, [now]);
+
+  const submitCustom = () => {
+    const parsed = parseReminderInput(customDraft);
+    if (parsed === null) {
+      setCustomInvalid(true);
+      return;
+    }
+    setCustomInvalid(false);
+    setCustomOpen(false);
+    setCustomDraft("");
+    onSetReminder(parsed);
+  };
+
+  return (
+    <View style={styles.reminderEditor}>
+      <View style={styles.reminderChipsRow}>
+        {dueAt !== null ? (
+          <View
+            style={[
+              styles.reminderChip,
+              {
+                backgroundColor: theme.colors.surface2,
+                borderColor: theme.colors.border,
+              },
+            ]}
+          >
+            <Icon name="AlarmClock" size={11} color={theme.colors.accent} />
+            <Text style={[styles.reminderChipText, { color: theme.colors.foreground }]}>
+              {formatReminderLabel(dueAt, now)}
+            </Text>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Clear reminder"
+              hitSlop={6}
+              onPress={() => {
+                setCustomOpen(false);
+                onSetReminder(null);
+              }}
+            >
+              <Icon name="X" size={11} color={theme.colors.foregroundMuted} />
+            </Pressable>
+          </View>
+        ) : null}
+        {presets.map((preset) => {
+          const active = dueAt === preset.dueAt;
+          return (
+            <Pressable
+              key={preset.label}
+              accessibilityRole="button"
+              accessibilityState={{ selected: active }}
+              accessibilityLabel={`Remind ${preset.label}`}
+              onPress={() => {
+                setCustomOpen(false);
+                onSetReminder(preset.dueAt);
+              }}
+              style={({ pressed }) => [
+                styles.reminderChip,
+                {
+                  backgroundColor: active || pressed ? theme.colors.surface2 : theme.colors.surface0,
+                  borderColor: active ? theme.colors.accent : theme.colors.border,
+                },
+              ]}
+            >
+              <Text
+                style={[
+                  styles.reminderChipText,
+                  { color: active ? theme.colors.accent : theme.colors.foregroundMuted },
+                ]}
+              >
+                {preset.label}
+              </Text>
+            </Pressable>
+          );
+        })}
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Set a custom reminder time"
+          accessibilityState={{ expanded: customOpen }}
+          onPress={() => {
+            if (customOpen) {
+              setCustomOpen(false);
+              setCustomInvalid(false);
+            } else {
+              setCustomDraft(dueAt !== null ? formatReminderInput(dueAt) : "");
+              setCustomInvalid(false);
+              setCustomOpen(true);
+              setTimeout(() => customInputRef.current?.focus(), 0);
+            }
+          }}
+          style={({ pressed }) => [
+            styles.reminderChip,
+            {
+              backgroundColor: customOpen || pressed ? theme.colors.surface2 : theme.colors.surface0,
+              borderColor: customOpen ? theme.colors.accent : theme.colors.border,
+            },
+          ]}
+        >
+          <Icon name="CalendarClock" size={11} color={theme.colors.foregroundMuted} />
+          <Text style={[styles.reminderChipText, { color: theme.colors.foregroundMuted }]}>
+            Custom…
+          </Text>
+        </Pressable>
+      </View>
+      {customOpen ? (
+        <View style={styles.reminderCustomRow}>
+          <TextInput
+            ref={customInputRef}
+            value={customDraft}
+            onChangeText={(text) => {
+              setCustomDraft(text);
+              if (customInvalid) setCustomInvalid(false);
+            }}
+            onSubmitEditing={submitCustom}
+            submitBehavior="submit"
+            returnKeyType="done"
+            placeholder="YYYY-MM-DD HH:mm"
+            placeholderTextColor={theme.colors.foregroundMuted}
+            accessibilityLabel="Custom reminder time"
+            style={[
+              styles.reminderCustomInput,
+              {
+                color: theme.colors.foreground,
+                backgroundColor: theme.colors.surface0,
+                borderColor: customInvalid ? theme.colors.statusDanger : theme.colors.border,
+              },
+            ]}
+          />
+          {customInvalid ? (
+            <Text style={[styles.reminderCustomError, { color: theme.colors.statusDanger }]}>
+              Use YYYY-MM-DD HH:mm (time optional)
+            </Text>
+          ) : null}
+        </View>
+      ) : null}
     </View>
   );
 }
@@ -2688,6 +2936,55 @@ const styles = StyleSheet.create({
     lineHeight: 15,
     fontWeight: "500",
     flexShrink: 1,
+  },
+  itemReminder: {
+    flexDirection: "row",
+    alignItems: "center",
+    alignSelf: "flex-start",
+    gap: 4,
+  },
+  itemReminderText: {
+    fontSize: 11.5,
+    lineHeight: 15,
+    fontWeight: "500",
+  },
+  reminderEditor: {
+    marginTop: 8,
+    gap: 6,
+  },
+  reminderChipsRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 6,
+  },
+  reminderChip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 999,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  reminderChipText: {
+    fontSize: 11.5,
+    fontWeight: "500",
+  },
+  reminderCustomRow: {
+    gap: 4,
+  },
+  reminderCustomInput: {
+    alignSelf: "flex-start",
+    minWidth: 180,
+    borderRadius: 8,
+    borderWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    fontSize: 12.5,
+  },
+  reminderCustomError: {
+    fontSize: 11.5,
   },
   chevronButton: {
     alignItems: "center",

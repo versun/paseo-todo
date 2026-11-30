@@ -1,6 +1,6 @@
 TODO manages task lists backed by plain Markdown `TODO.md` files on the daemon machine, with an Inbox in `~/TODO.md` and one list per project in `<project root>/TODO.md`. Because tasks live in standard Markdown files, both you and your coding agents can read and edit them directly.
 
-Requires Paseo 0.15.4 or later.
+Requires Paseo 0.18.0 or later (reminders use the plugin notification API introduced in 0.18).
 
 ## Where tasks appear
 
@@ -18,8 +18,17 @@ Requires Paseo 0.15.4 or later.
 - Long-press and drag any row to reorder it within a list or move it to another project while preserving its completion state and note.
 - Completed tasks collapse under each list, and views refresh automatically every few seconds.
 
+## Reminders
+
+- Add `!YYYY-MM-DD HH:mm` (time optional, defaults to 09:00) anywhere in a task, in the daemon's local time: `- [ ] Submit the report !2026-12-05 09:00`.
+- When a reminder comes due, the plugin sends a notification to your active desktop or web client, and as a mobile push when you are away. Tapping it opens the TODO screen.
+- Tasks with a reminder show a clock chip under the title: red once overdue, amber within 24 hours, muted otherwise.
+- The detail panel offers one-tap presets (in 1 hour, tonight, tomorrow morning, Monday morning) and a custom input; the token is plain text in the task, so you can also type or edit it directly.
+- Completed tasks never notify. Reminders fire once per task text; editing the text re-arms them. A daemon restart re-fires missed reminders within a 24-hour grace window, and the scanner starts once any client uses the plugin.
+
 ## Storage and safety
 
 - All data stays local on the daemon host as `- [ ]` Markdown checkboxes with no external network requests.
-- Indented lines beneath a task store its note; a linked workspace is saved at the top of the note as `[name](paseo:workspace:<id>)`.
+- Indented lines beneath a task store its note; a linked workspace is saved at the top of the note as `[name](paseo:workspace:<id>)`; reminder times live inside the task text as `!YYYY-MM-DD HH:mm` tokens.
+- Which reminders already fired is tracked in a small state file under `~/.paseo/todo-plugin/`; deleting it only re-fires reminders still inside the grace window.
 - `TODO.md` is created only when you add a task. Edits preserve surrounding content and line endings, and writes are rejected if the file changed on disk since the last refresh.

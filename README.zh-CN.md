@@ -15,7 +15,7 @@
 
 ## 安装
 
-需要 Paseo `>= 0.15.4`：
+需要 Paseo `>= 0.18.0`：
 
 ```bash
 paseo plugin add versun/todo
@@ -27,6 +27,7 @@ paseo plugin add versun/todo
 - **随时触手可及** — 在 **Explorer TODO 标签页**、聊天框上方 **`TODO · N` 胶囊**、`/todo [任务]` 斜杠命令和 Command Center 中无缝操作。
 - **工作区一键直达** — 将任务绑定到对应 Paseo 工作区，随时一键跳转回原会话上下文。
 - **顺滑编辑体验** — 支持勾选、行内编辑、多行备注，以及长按拖拽排序或跨项目移动任务。
+- **提醒送达到人** — 在任务里写 `!YYYY-MM-DD HH:mm`，到期即推送桌面或移动端通知；任务行按时效显示彩色时钟 chip。
 - **纯 Markdown 存储** — 基于标准 `- [ ]` 复选框语法，保留原文件格式与换行风格，并在并发修改时防止误写。
 
 完整功能说明见 [OVERVIEW.md](OVERVIEW.md)。

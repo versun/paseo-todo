@@ -15,7 +15,7 @@ One Inbox (`~/TODO.md`) plus one list per project (`<project>/TODO.md`) — huma
 
 ## Install
 
-Requires Paseo `>= 0.15.4`:
+Requires Paseo `>= 0.18.0`:
 
 ```bash
 paseo plugin add versun/todo
@@ -27,6 +27,7 @@ paseo plugin add versun/todo
 - **Always in flow** — Access the current project's tasks from the **Explorer TODO tab**, the **`TODO · N` composer pill**, `/todo [task]`, or Command Center.
 - **Workspace linking** — Bind any task to a Paseo workspace and jump straight back into that session with one click.
 - **Effortless editing** — Check off, inline-edit, attach notes, and long-press drag to reorder or move tasks across lists.
+- **Reminders that reach you** — Add `!YYYY-MM-DD HH:mm` to any task and get a desktop or mobile push notification when it's due; tasks show clock chips colored by urgency.
 - **Zero lock-in** — Reads and writes standard `- [ ]` Markdown checklists while preserving your formatting and guarding against concurrent edits.
 
 See [OVERVIEW.md](OVERVIEW.md) for the complete reference.
