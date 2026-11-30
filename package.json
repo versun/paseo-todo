@@ -1,10 +1,11 @@
 {
   "name": "todo",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "license": "MIT",
   "files": [
     "paseo-plugin.json",
     "OVERVIEW.md",
+    "OVERVIEW.*.md",
     "index.client.tsx",
     "index.server.ts",
     "client/",

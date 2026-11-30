@@ -2,6 +2,11 @@
   "id": "todo",
   "name": "TODO",
   "description": "Task lists backed by plain TODO.md files, in a screen, a workspace tab, and a slash command",
+  "translations": {
+    "zh-CN": {
+      "description": "以纯 Markdown TODO.md 文件存储的任务清单，提供汇总界面、workspace 标签页和斜杠命令"
+    }
+  },
   "icon": "assets/icon.png",
   "media": ["assets/todo-screen.png", "assets/todo-tab.png", "assets/composer-pill.png"],
   "requirements": {
