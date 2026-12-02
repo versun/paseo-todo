@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { PluginNotifications } from "@getpaseo/plugin/server";
 import {
@@ -14,6 +14,7 @@ import {
   parseItems,
   readText,
   resolveTodoTargets,
+  writeText,
   type PaseoApi,
 } from "./todo";
 
@@ -31,8 +32,6 @@ export type ReminderCandidate = {
   key: string;
   /** Task text without the `!…` token, for display. */
   title: string;
-  /** The full task line as written, token included. */
-  rawText: string;
   dueAt: number;
   path: string;
   projectLabel: string;
@@ -78,7 +77,6 @@ export function scanReminderCandidates(
       const candidate: ReminderCandidate = {
         key,
         title: taskDisplayTitle(item.text),
-        rawText: item.text,
         dueAt: reminder.dueAt,
         path: file.path,
         projectLabel: file.label,
@@ -111,7 +109,7 @@ export async function loadReminderState(statePath: string): Promise<ReminderStat
 
 export async function saveReminderState(statePath: string, state: ReminderState): Promise<void> {
   await mkdir(dirname(statePath), { recursive: true });
-  await writeFile(statePath, `${JSON.stringify(state)}\n`, "utf8");
+  await writeText(statePath, `${JSON.stringify(state)}\n`);
 }
 
 /** Drop fired markers older than the retention window. */
@@ -166,7 +164,6 @@ export async function runReminderScan(deps: {
   // Sequential sends: burst is rarely >1, and the rate limiter refills one
   // credit every 6 s, so backlogged reminders spread across scans by design.
   for (const candidate of scan.fire) {
-    if (state.fired[candidate.key] !== undefined) continue;
     if (await deps.send(candidate)) {
       state.fired[candidate.key] = deps.now;
       firedCount += 1;
@@ -228,23 +225,23 @@ export function startReminderScanner(deps: {
   statePath: string;
   intervalMs?: number;
   now?: () => number;
-}): () => void {
+}): () => Promise<void> {
   const intervalMs = deps.intervalMs ?? SCAN_INTERVAL_MS;
   const now = deps.now ?? (() => Date.now());
   let stopped = false;
-  let running = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
 
   const send = async (candidate: ReminderCandidate): Promise<boolean> => {
+    if (stopped) return false;
     try {
+      // API limits count UTF-16 units; do not leave a split surrogate pair.
       const result = await deps.notifications.send({
-        title: candidate.title,
-        body: reminderBody(candidate, now()),
+        title: candidate.title.slice(0, 160).replace(/[\uD800-\uDBFF]$/, ""),
+        body: reminderBody(candidate, now()).slice(0, 500).replace(/[\uD800-\uDBFF]$/, ""),
         key: notificationKey(candidate.key),
         open: { type: "screen", screenId: "todos" },
       });
-      if (result.status === "rate_limited") return false;
-      return true;
+      return result.status !== "rate_limited";
     } catch (error) {
       console.error(`[todo] reminder notification failed for ${candidate.path}`, error);
       return false;
@@ -252,22 +249,22 @@ export function startReminderScanner(deps: {
   };
 
   const pass = async () => {
-    if (stopped || running) return;
-    running = true;
+    if (stopped) return;
     try {
       const files = await collectTodoFiles(deps.paseo);
+      if (stopped) return;
       await runReminderScan({ files, statePath: deps.statePath, now: now(), send });
     } catch (error) {
       console.error("[todo] reminder scan failed", error);
     } finally {
-      running = false;
-      if (!stopped) timer = setTimeout(() => void pass(), intervalMs);
+      if (!stopped) timer = setTimeout(() => { pending = pass(); }, intervalMs);
     }
   };
 
-  void pass();
+  let pending = pass();
   return () => {
     stopped = true;
     if (timer) clearTimeout(timer);
+    return pending;
   };
 }

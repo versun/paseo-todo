@@ -78,7 +78,7 @@ export async function readText(path: string): Promise<string> {
  * bits, and falls back to an in-place write when the temp file cannot be
  * created (read-only directory) or the path is a dangling symlink.
  */
-async function writeText(path: string, content: string): Promise<void> {
+export async function writeText(path: string, content: string): Promise<void> {
   let target = path;
   try {
     target = await realpath(path);
@@ -266,6 +266,20 @@ export async function canonicalTodoPath(path: string): Promise<string> {
 }
 
 /**
+ * Where a project root's tasks live: a root resolving to `~` aliases the inbox,
+ * while `~/.paseo` (Paseo's own home) and a missing root have no list at all.
+ */
+async function classifyRoot(
+  root: string | undefined,
+): Promise<{ kind: "home" | "none" } | { kind: "project"; canonical: string }> {
+  if (!root) return { kind: "none" };
+  const [canonical, { home, paseo }] = await Promise.all([canonicalDir(root), canonicalHomeDirs()]);
+  if (canonical === home) return { kind: "home" };
+  if (canonical === paseo) return { kind: "none" };
+  return { kind: "project", canonical };
+}
+
+/**
  * Every physical TODO.md the plugin cares about: the inbox plus one per valid
  * project (unsorted). Projects rooted at `~`/`~/.paseo` or without a root are
  * excluded; home-rooted ones are reported in `homeProjectIds` so callers can
@@ -281,33 +295,29 @@ export async function resolveTodoTargets(paseo: PaseoApi): Promise<{
     PROJECTS_TIMEOUT_MS,
     "Timed out listing projects",
   );
-  const [{ home, paseo: paseoHome }, canonicalInboxPath] = await Promise.all([
-    canonicalHomeDirs(),
+  const [canonicalInboxPath, classified] = await Promise.all([
     canonicalTodoPath(INBOX_FILE),
+    Promise.all(
+      projects.map(async (project) => {
+        const root = await classifyRoot(project.projectRootPath);
+        if (root.kind !== "project") return { project, kind: root.kind, target: null };
+        const path = join(project.projectRootPath, "TODO.md");
+        const target: TodoTarget = {
+          projectId: project.projectId,
+          label: projectLabel(project),
+          path,
+          // Same rule as `canonicalTodoPath`, reusing the directory resolved above.
+          canonicalPath: await realpath(path).catch(() => join(root.canonical, "TODO.md")),
+        };
+        return { project, kind: root.kind, target };
+      }),
+    ),
   ]);
-  const classified = await Promise.all(
-    projects.map(async (project) => {
-      const root = project.projectRootPath;
-      const canonical = root ? await canonicalDir(root) : "";
-      if (canonical === "" || canonical === home || canonical === paseoHome) {
-        return { project, canonical, target: null };
-      }
-      const path = join(root, "TODO.md");
-      const target: TodoTarget = {
-        projectId: project.projectId,
-        label: projectLabel(project),
-        path,
-        // Same rule as `canonicalTodoPath`, reusing the directory resolved above.
-        canonicalPath: await realpath(path).catch(() => join(canonical, "TODO.md")),
-      };
-      return { project, canonical, target };
-    }),
-  );
   return {
     canonicalInboxPath,
     projects: classified.flatMap(({ target }) => (target ? [target] : [])),
     homeProjectIds: classified
-      .filter(({ canonical }) => canonical === home)
+      .filter(({ kind }) => kind === "home")
       .map(({ project }) => project.projectId),
   };
 }
@@ -321,16 +331,10 @@ async function resolvePath(paseo: PaseoApi, projectId: string | null): Promise<s
     "Timed out looking up the project",
   );
   const project = projects.find((item) => item.projectId === projectId);
-  const canonical = project?.projectRootPath
-    ? await canonicalDir(project.projectRootPath)
-    : "";
-  const { home, paseo: paseoHome } = await canonicalHomeDirs();
+  const root = await classifyRoot(project?.projectRootPath);
   // A workspace rooted at `~` (or a symlink to it) uses the inbox list.
-  if (canonical === home) return INBOX_FILE;
-  // `~/.paseo` is Paseo's own home; neither it nor an unknown root is a project.
-  if (!project || canonical === "" || canonical === paseoHome) {
-    throw new Error("Project not found");
-  }
+  if (root.kind === "home") return INBOX_FILE;
+  if (!project || root.kind === "none") throw new Error("Project not found");
   return join(project.projectRootPath, "TODO.md");
 }
 
@@ -425,6 +429,7 @@ export async function listTodosHandler(
           workspaceId: activeWorkspaceByProject.get(target.projectId) ?? null,
           label: target.label,
           path: target.path,
+          canonicalPath: target.canonicalPath,
           items: loaded.items,
           error: loaded.error,
         };
@@ -438,6 +443,7 @@ export async function listTodosHandler(
       workspaceId: null,
       label: "Inbox",
       path: INBOX_FILE,
+      canonicalPath: targets.canonicalInboxPath,
       items: inboxLoad.items,
       error: inboxLoad.error,
     },
@@ -520,10 +526,8 @@ export async function noteTodoHandler(
     if (next) {
       for (const noteLine of next.split("\n")) {
         const lineText = `${indent}${noteLine}`;
-        // A note shaped like a checkbox ("- [ ] …") or a workspace link marker
-        // would re-parse as a task or binding. A zero-width space is invisible,
-        // is not `\s`, and noteText() drops it again on read.
-        const escaped = CHECKBOX.test(lineText) || WORKSPACE_LINK.test(noteLine);
+        // Double literal escape prefixes so decoding never consumes user text.
+        const escaped = noteLine.startsWith("\u200B") || CHECKBOX.test(lineText) || WORKSPACE_LINK.test(noteLine);
         replacement.push({ text: escaped ? `${indent}\u200B${noteLine}` : lineText, eol });
       }
     }
@@ -545,9 +549,9 @@ export async function linkTodoHandler(
     const end = noteBlockEnd(lines, line);
     const block = lines.slice(line + 1, end);
     const linkLines = block.filter((entry) => parseWorkspaceLink(entry.text) !== null);
+    const rest = block.filter((entry) => parseWorkspaceLink(entry.text) === null);
     if (marker === null) {
       if (linkLines.length === 0) return null; // Already unlinked.
-      const rest = block.filter((entry) => parseWorkspaceLink(entry.text) === null);
       const hasNote = rest.some((entry) => noteText(entry.text) !== "");
       lines.splice(line + 1, end - line - 1, ...(hasNote ? rest : []));
       return joinLines(lines);
@@ -559,7 +563,6 @@ export async function linkTodoHandler(
     }
     const eol = lines[line].eol || dominantEol(lines);
     if (!lines[line].eol) lines[line].eol = eol;
-    const rest = block.filter((entry) => parseWorkspaceLink(entry.text) === null);
     lines.splice(line + 1, end - line - 1, { text: markerText, eol }, ...rest);
     return joinLines(lines);
   });
@@ -645,6 +648,13 @@ export async function moveTodoHandler(
     const { line } = locateLine(lines, index, text);
     const block = lines.splice(line, noteBlockEnd(lines, line) - line);
     const targetLines = splitLines(target);
+    // Adopt the destination's line endings so a move never leaves them mixed.
+    if (targetLines.some((entry) => entry.eol)) {
+      const eol = dominantEol(targetLines);
+      for (const entry of block) {
+        if (entry.eol) entry.eol = eol;
+      }
+    }
     insertBlock(targetLines, block, toIndex);
     // Write the destination first: a crash between the two writes leaves the
     // task duplicated, never lost.

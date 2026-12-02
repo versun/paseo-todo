@@ -2,11 +2,13 @@ import assert from "node:assert/strict";
 import {
   chmodSync,
   existsSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -16,7 +18,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, beforeEach, describe, test } from "node:test";
-import type { PluginHandlerContext } from "@getpaseo/plugin/server";
+import type { PluginHandlerContext, PluginNotificationSendInput } from "@getpaseo/plugin/server";
 
 // The server module reads homedir() at load time, so point HOME at a sandbox
 // before importing it. Nothing here touches the real ~/TODO.md.
@@ -28,6 +30,7 @@ mkdirSync(HOME);
 process.env.HOME = HOME;
 
 const server = await import("../server/todo");
+const reminders = await import("../server/reminders");
 
 type FakeProject = { projectId: string; projectRootPath: string; projectDisplayName: string };
 
@@ -62,27 +65,55 @@ const P = "p1";
 // and long-press drag gesture rules cannot regress. The server tests below
 // keep exercising the RPC layer.
 const {
+  bucketScheduledTodos,
+  buildCalendarMonth,
+  calendarDayDiff,
+  collectScheduledTodos,
   computeDropTarget,
   createHorizontalDragScroll,
   createLongPressDrag,
+  defaultReminderTimeForDate,
   DRAG_HOLD_MS,
   DRAG_SLOP_PX,
   DRAG_SUPPRESS_PRESS_MS,
   eventPoint,
+  formatCalendarMonthTitle,
+  formatReminderLabel,
+  formatReminderToken,
+  formatTimeHHMM,
   HORIZONTAL_DRAG_SLOP_PX,
+  localDueAt,
   moveInData,
+  normalizeReminderDueAt,
+  parseReminder,
+  parseTimeInput,
   pathFor,
+  reminderQuickPresets,
+  reminderUrgency,
+  replaceTaskTitle,
+  setTaskReminder,
+  shiftCalendarMonth,
+  stepReminderTime,
+  stripReminder,
+  updateFile,
   visibleTodoFiles,
   wheelDeltaToHorizontalPx,
 } = await import("../shared/todo");
 type TodoFile = import("../shared/todo").TodoFile;
 type TodoListData = import("../shared/todo").TodoListData;
 
+function deferred<T>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  const promise = new Promise<T>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
 const fileFor = (projectId: string | null, ...doneFlags: boolean[]): TodoFile => ({
   projectId,
   workspaceId: null,
   label: projectId ?? "Inbox",
   path: projectId === null ? join(HOME, "TODO.md") : join(ROOT, projectId, "TODO.md"),
+  canonicalPath: projectId === null ? join(HOME, "TODO.md") : join(ROOT, projectId, "TODO.md"),
   items: doneFlags.map((done, index) => ({
     index,
     text: `t${index}`,
@@ -355,6 +386,11 @@ describe("long-press drag gesture", () => {
       moveInData(data, { projectId: null, index: 0, toProjectId: null, toIndex: 1 }),
       data,
     );
+    // An out-of-range drop is clamped like the server's, so the last item stays put.
+    assert.equal(
+      moveInData(data, { projectId: null, index: 1, toProjectId: null, toIndex: 9 }),
+      data,
+    );
 
     // Reordering within inbox updates indices.
     const reordered = moveInData(data, {
@@ -593,6 +629,30 @@ describe("edit", () => {
 });
 
 describe("note", () => {
+  test("literal zero-width prefixes round-trip alongside escaped note shapes", async () => {
+    writeFileSync(FILE, "- [ ] alpha\n- [ ] beta\n");
+    await link(0, "alpha", "real-workspace", "Real workspace");
+    const note = [
+      "\u200Bplain",
+      "\u200B\u200Bdouble",
+      "\u200B",
+      "- [ ] checkbox",
+      "[fake](paseo:workspace:fake)",
+      "\u200B- [ ] checkbox",
+      "\u200B[fake](paseo:workspace:fake)",
+    ].join("\n");
+    await setNote(0, "alpha", note);
+    const items = await itemsOf();
+    assert.equal(items.length, 2);
+    assert.equal(items[0].note, note);
+    assert.equal(items[0].workspaceId, "real-workspace");
+    const before = statSync(FILE).ino;
+    await setNote(0, "alpha", note);
+    assert.equal(statSync(FILE).ino, before);
+    await setNote(0, "alpha", "");
+    assert.equal((await itemsOf())[0].note, "");
+  });
+
   test("notes are written indented under the task and read back", async () => {
     writeFileSync(FILE, "- [ ] alpha\n- [ ] beta\n");
     await setNote(0, "alpha", "first\nsecond");
@@ -881,6 +941,15 @@ describe("move between files", () => {
     assert.equal(read2(), "- [ ] z\n- [x] b\n  keep me\n");
   });
 
+  test("the moved block adopts the destination's line endings", async () => {
+    twoProjects();
+    writeFileSync(FILE, "- [ ] a\r\n  note\r\n- [ ] b\r\n");
+    writeFileSync(FILE2, "- [ ] z\n- [ ] y\n");
+    await move(0, "a", 1, P, "p2");
+    assert.equal(read(), "- [ ] b\r\n");
+    assert.equal(read2(), "- [ ] z\n- [ ] a\n  note\n- [ ] y\n");
+  });
+
   test("creates the destination TODO.md when missing", async () => {
     twoProjects();
     writeFileSync(FILE, "- [ ] a\n- [ ] b\n");
@@ -968,6 +1037,89 @@ describe("list", () => {
     assert.match(list.projects[0].error ?? "", /EISDIR|directory/i);
     assert.deepEqual(list.inbox.items, []);
     assert.equal(list.inbox.error, undefined);
+  });
+});
+
+describe("canonical file identity", () => {
+  for (const kind of ["directory", "file", "inbox"] as const) {
+    test(`${kind} aliases keep display paths while sharing edits, moves, and reminders`, async () => {
+      const alias = mkdtempSync(join(SANDBOX, "identity-"));
+      let aliasRoot = alias;
+      let sourceProjectId: string | null = P;
+      let sourcePath = FILE;
+      if (kind === "directory") {
+        aliasRoot = join(alias, "project-link");
+        symlinkSync(ROOT, aliasRoot);
+      } else if (kind === "file") {
+        symlinkSync(FILE, join(aliasRoot, "TODO.md"));
+      } else {
+        sourceProjectId = null;
+        sourcePath = join(HOME, "TODO.md");
+        symlinkSync(sourcePath, join(aliasRoot, "TODO.md"));
+      }
+      projects.push({ projectId: "alias", projectRootPath: aliasRoot, projectDisplayName: "Alias" });
+      writeFileSync(sourcePath, "- [ ] first !2026-12-05 09:00\n- [ ] second\n");
+      const data = await server.listTodosHandler({}, ctx);
+      const source = sourceProjectId === null ? data.inbox : data.projects.find((file) => file.projectId === P)!;
+      const aliased = data.projects.find((file) => file.projectId === "alias")!;
+      assert.equal(source.path, sourcePath);
+      assert.equal(aliased.path, join(aliasRoot, "TODO.md"));
+      assert.notEqual(source.path, aliased.path);
+      assert.equal(source.canonicalPath, realpathSync(sourcePath));
+      assert.equal(aliased.canonicalPath, source.canonicalPath);
+      assert.equal(pathFor(data, "alias"), source.canonicalPath);
+
+      const updated = updateFile(data, "alias", (items) =>
+        items.map((item) => item.index === 0 ? { ...item, done: true } : item),
+      )!;
+      const changed = [updated.inbox, ...updated.projects].filter((file) => file.canonicalPath === source.canonicalPath);
+      assert.equal(changed.length, 2);
+      assert.ok(changed.every((file) => file.items[0].done));
+      assert.equal(collectScheduledTodos([source, aliased]).length, 1);
+
+      assert.equal(moveInData(data, {
+        projectId: sourceProjectId, index: 1, toProjectId: "alias", toIndex: 99,
+      }), data);
+      const optimistic = moveInData(data, {
+        projectId: sourceProjectId, index: 0, toProjectId: "alias", toIndex: 2,
+      })!;
+      await move(0, source.items[0].text, 2, sourceProjectId, "alias");
+      const actual = await server.listTodosHandler({}, ctx);
+      assert.deepEqual(optimistic, actual);
+    });
+  }
+
+  test("cross-file moves update aliases at both ends exactly once", async () => {
+    const parent = mkdtempSync(join(SANDBOX, "cross-identity-"));
+    const sourceAlias = join(parent, "source-alias");
+    const destination = join(parent, "destination");
+    const destinationAlias = join(parent, "destination-alias");
+    mkdirSync(destination);
+    symlinkSync(ROOT, sourceAlias);
+    symlinkSync(destination, destinationAlias);
+    projects.push(
+      { projectId: "source-alias", projectRootPath: sourceAlias, projectDisplayName: "Source alias" },
+      { projectId: "destination", projectRootPath: destination, projectDisplayName: "Destination" },
+      { projectId: "destination-alias", projectRootPath: destinationAlias, projectDisplayName: "Destination alias" },
+    );
+    writeFileSync(FILE, "- [ ] first\n  note\n  [Bound](paseo:workspace:bound)\n- [ ] second\n");
+    writeFileSync(join(destination, "TODO.md"), "- [x] existing\n");
+    const data = await server.listTodosHandler({}, ctx);
+    const optimistic = moveInData(data, {
+      projectId: "source-alias", index: 0, toProjectId: "destination-alias", toIndex: 99,
+    });
+    await move(0, "first", 99, "source-alias", "destination-alias");
+    assert.deepEqual(optimistic, await server.listTodosHandler({}, ctx));
+  });
+
+  test("a missing file under a directory alias gets the same canonical identity", async () => {
+    const parent = mkdtempSync(join(SANDBOX, "missing-identity-"));
+    const alias = join(parent, "alias");
+    symlinkSync(ROOT, alias);
+    projects.push({ projectId: "alias", projectRootPath: alias, projectDisplayName: "Alias" });
+    const data = await server.listTodosHandler({}, ctx);
+    assert.equal(data.projects[0].canonicalPath, join(realpathSync(ROOT), "TODO.md"));
+    assert.equal(data.projects[0].canonicalPath, data.projects[1].canonicalPath);
   });
 });
 
@@ -1132,29 +1284,6 @@ describe("workspace link", () => {
   });
 });
 
-
-const {
-  bucketScheduledTodos,
-  buildCalendarMonth,
-  calendarDayDiff,
-  collectScheduledTodos,
-  defaultReminderTimeForDate,
-  formatCalendarMonthTitle,
-  formatReminderLabel,
-  formatReminderToken,
-  formatTimeHHMM,
-  localDueAt,
-  normalizeReminderDueAt,
-  parseReminder,
-  parseTimeInput,
-  reminderQuickPresets,
-  reminderUrgency,
-  replaceTaskTitle,
-  setTaskReminder,
-  shiftCalendarMonth,
-  stepReminderTime,
-  stripReminder,
-} = await import("../shared/todo");
 
 describe("reminder token parsing", () => {
   test("parses datetime and date-only tokens, date-only fires at 09:00", () => {
@@ -1393,6 +1522,7 @@ describe("reminder picker calendar and time helpers", () => {
       workspaceId: null,
       label: "Inbox",
       path: join(HOME, "TODO.md"),
+      canonicalPath: join(HOME, "TODO.md"),
       items: [
         { index: 0, text: "late !2026-12-01 10:00", done: false, note: "", workspaceId: null, workspaceLabel: null },
         { index: 1, text: "done late !2026-12-01 08:00", done: true, note: "", workspaceId: null, workspaceLabel: null },
@@ -1404,6 +1534,7 @@ describe("reminder picker calendar and time helpers", () => {
       workspaceId: null,
       label: "P1",
       path: join(ROOT, "TODO.md"),
+      canonicalPath: join(ROOT, "TODO.md"),
       items: [
         { index: 0, text: "later today !2026-12-01 18:00", done: false, note: "", workspaceId: null, workspaceLabel: null },
         { index: 1, text: "next week !2026-12-07 09:00", done: false, note: "", workspaceId: null, workspaceLabel: null },
@@ -1430,8 +1561,6 @@ describe("reminder picker calendar and time helpers", () => {
   });
 });
 
-const reminders = await import("../server/reminders");
-
 describe("reminder scanning", () => {
   const SCAN_HOME = mkdtempSync(join(SANDBOX, "scan-"));
   const scanStatePath = join(SCAN_HOME, "state", "reminders.json");
@@ -1441,6 +1570,132 @@ describe("reminder scanning", () => {
     label,
     path,
     items: server.parseItems(texts.map((text) => `- [ ] ${text}`).join("\n") + "\n"),
+  });
+
+  test("stopping during file collection prevents notifications", async () => {
+    const listed = deferred<{ projects: FakeProject[] }>();
+    const statePath = join(SCAN_HOME, "stopped-before-send.json");
+    writeFileSync(FILE, "- [ ] ping !2026-12-05 08:30\n");
+    let calls = 0;
+    const stop = reminders.startReminderScanner({
+      paseo: { ...ctx.paseo, projects: { list: () => listed.promise } } as typeof ctx.paseo,
+      notifications: { send: async () => { calls += 1; return { status: "sent", notificationId: "n" }; } },
+      statePath,
+      now: () => NOW,
+    });
+    const stopped = stop();
+    listed.resolve({ projects });
+    await stopped;
+    assert.equal(calls, 0);
+    assert.equal(existsSync(statePath), false);
+    await stop();
+  });
+
+  test("stopping during a send persists its success but skips remaining reminders", { timeout: 5000 }, async () => {
+    const started = deferred<void>();
+    const release = deferred<void>();
+    const statePath = join(SCAN_HOME, "stopped-during-send.json");
+    writeFileSync(FILE, "- [ ] first !2026-12-05 08:30\n- [ ] second !2026-12-05 08:30\n");
+    const sent: string[] = [];
+    const stop = reminders.startReminderScanner({
+      paseo: ctx.paseo,
+      notifications: { send: async ({ title }) => {
+        sent.push(title);
+        started.resolve();
+        await release.promise;
+        return { status: "sent", notificationId: "n" };
+      } },
+      statePath,
+      now: () => NOW,
+    });
+    try {
+      await started.promise;
+      const stopped = stop();
+      release.resolve();
+      await stopped;
+      assert.deepEqual(sent, ["first"]);
+      const state = await reminders.loadReminderState(statePath);
+      const files = [fileWith("P1", realpathSync(FILE), "first !2026-12-05 08:30", "second !2026-12-05 08:30")];
+      assert.deepEqual(reminders.scanReminderCandidates(files, state.fired, NOW).fire.map((item) => item.title), ["second"]);
+    } finally {
+      release.resolve();
+      await stop();
+    }
+  });
+
+  test("stopping a timer-started scan waits for persistence and cancels later passes", { timeout: 5000 }, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const scheduled = deferred<void>();
+    const started = deferred<void>();
+    const release = deferred<void>();
+    const intervalMs = 50;
+    const timeout = globalThis.setTimeout;
+    t.mock.method(globalThis, "setTimeout", (...args: Parameters<typeof timeout>) => {
+      const timer = timeout(...args);
+      if (args[1] === intervalMs) scheduled.resolve();
+      return timer;
+    });
+    const statePath = join(SCAN_HOME, "stopped-second-pass.json");
+    const text = "retry !2026-12-05 08:30";
+    writeFileSync(FILE, `- [ ] ${text}\n`);
+    let calls = 0;
+    const stop = reminders.startReminderScanner({
+      paseo: ctx.paseo,
+      notifications: { send: async () => {
+        if (++calls === 1) return { status: "rate_limited" };
+        started.resolve();
+        await release.promise;
+        return { status: "sent", notificationId: "n" };
+      } },
+      statePath,
+      intervalMs,
+      now: () => NOW,
+    });
+    try {
+      await scheduled.promise;
+      t.mock.timers.tick(intervalMs);
+      await started.promise;
+      const stopped = stop();
+      release.resolve();
+      await stopped;
+      const key = reminders.reminderKey(realpathSync(FILE), Date.parse("2026-12-05T08:30:00"), text);
+      assert.equal((await reminders.loadReminderState(statePath)).fired[key], NOW);
+      t.mock.timers.tick(intervalMs * 3);
+      assert.equal(calls, 2);
+    } finally {
+      release.resolve();
+      await stop();
+    }
+  });
+
+  test("long notification text fits API limits without changing reminder identity", { timeout: 5000 }, async () => {
+    const received = deferred<PluginNotificationSendInput>();
+    const statePath = join(SCAN_HOME, "long-notification.json");
+    const title = `${"x".repeat(159)}\u{20000}${"y".repeat(30)}`;
+    const text = `${title} !2026-12-05 08:30`;
+    projects[0].projectDisplayName = `${"p".repeat(499)}\u{20000}${"q".repeat(30)}`;
+    writeFileSync(FILE, `- [ ] ${text}\n`);
+    const stop = reminders.startReminderScanner({
+      paseo: ctx.paseo,
+      notifications: { send: async (input) => {
+        received.resolve(input);
+        return { status: "sent", notificationId: "n" };
+      } },
+      statePath,
+      now: () => NOW,
+    });
+    try {
+      const notification = await received.promise;
+      await stop();
+      assert.equal(notification.title, "x".repeat(159));
+      assert.equal(notification.body, "p".repeat(499));
+      const key = reminders.reminderKey(realpathSync(FILE), Date.parse("2026-12-05T08:30:00"), text);
+      assert.equal(notification.key, reminders.notificationKey(key));
+      assert.equal((await reminders.loadReminderState(statePath)).fired[key], NOW);
+      assert.equal(read(), `- [ ] ${text}\n`);
+    } finally {
+      await stop();
+    }
   });
 
   test("scanReminderCandidates fires due open tasks, skips done, future, fired, and duplicates", () => {
@@ -1540,6 +1795,35 @@ describe("reminder scanning", () => {
     assert.deepEqual(Object.keys(state.fired), ["recent"]);
   });
 
+  test("state replacement preserves links and permissions without truncating the old inode", async () => {
+    const directory = mkdtempSync(join(SCAN_HOME, "atomic-"));
+    const target = join(directory, "state.json");
+    const alias = join(directory, "alias.json");
+    const previous = join(directory, "previous.json");
+    const initial = { version: 1 as const, fired: { first: NOW } };
+    await reminders.saveReminderState(target, initial);
+    chmodSync(target, 0o640);
+    linkSync(target, previous);
+    symlinkSync(target, alias);
+    const next = { version: 1 as const, fired: { first: NOW, second: NOW + 1 } };
+    await reminders.saveReminderState(alias, next);
+    assert.deepEqual(await reminders.loadReminderState(alias), next);
+    assert.deepEqual(await reminders.loadReminderState(previous), initial);
+    assert.equal(lstatSync(alias).isSymbolicLink(), true);
+    assert.equal(statSync(target).mode & 0o777, 0o640);
+    assert.deepEqual(readdirSync(directory).sort(), ["alias.json", "previous.json", "state.json"]);
+  });
+
+  test("failed state replacement leaves existing data intact and removes temporary files", async () => {
+    const directory = mkdtempSync(join(SCAN_HOME, "failed-write-"));
+    const target = join(directory, "state.json");
+    mkdirSync(target);
+    writeFileSync(join(target, "keep"), "unchanged");
+    await assert.rejects(reminders.saveReminderState(target, { version: 1, fired: {} }));
+    assert.equal(readFileSync(join(target, "keep"), "utf8"), "unchanged");
+    assert.deepEqual(readdirSync(directory), ["state.json"]);
+  });
+
   test("notificationKey stays within the 128-char limit and is stable", () => {
     const long = reminders.reminderKey("/very/long/path/TODO.md", NOW, "x".repeat(500));
     const key = reminders.notificationKey(long);
@@ -1619,7 +1903,6 @@ describe("reminder scanning", () => {
     const candidate = {
       key: "k",
       title: "task",
-      rawText: "task !2026-12-05 08:00",
       dueAt,
       path: "/a/TODO.md",
       projectLabel: "Inbox",

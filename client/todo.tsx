@@ -359,6 +359,10 @@ function acquireWorkspaceDirectory(paseo: PaseoApi): () => void {
     if (workspaceDirRefs === 0) {
       workspaceDirStop?.();
       workspaceDirStop = null;
+      // Nobody keeps the directory current from here on, so a later observer
+      // must wait for a fresh snapshot instead of trusting these entries.
+      workspaceDirEntries.clear();
+      workspaceDirReady = false;
     }
   };
 }
@@ -518,14 +522,7 @@ function useTodos() {
     (data, { projectId, text }) =>
       updateFile(data, projectId, (items) => [
         ...items,
-        {
-          index: items.length,
-          text: normalizeTaskText(text),
-          done: false,
-          note: "",
-          workspaceId: null,
-          workspaceLabel: null,
-        },
+        { index: items.length, text, done: false, note: "", workspaceId: null, workspaceLabel: null },
       ]),
     setActionError,
   );
@@ -541,9 +538,7 @@ function useTodos() {
     editRpc,
     (data, { projectId, index, newText }) =>
       updateFile(data, projectId, (items) =>
-        items.map((item) =>
-          item.index === index ? { ...item, text: normalizeTaskText(newText) } : item,
-        ),
+        items.map((item) => (item.index === index ? { ...item, text: newText } : item)),
       ),
     setActionError,
   );
@@ -577,11 +572,7 @@ function useTodos() {
       updateFile(data, projectId, (items) => items.filter((item) => item.index !== index)),
     setActionError,
   );
-  const move = useTodoMutation(
-    moveRpc,
-    (data, input) => moveInData(data, input),
-    setActionError,
-  );
+  const move = useTodoMutation(moveRpc, moveInData, setActionError);
 
   return {
     data: query.data,
@@ -772,7 +763,7 @@ function TodoDragProvider({
           setDrop(null);
           setGhostFrame(null);
           if (!commit || !target) return;
-          if (target.file.path === active.file.path) {
+          if (target.file.canonicalPath === active.file.canonicalPath) {
             const landing =
               target.toIndex > active.item.index ? target.toIndex - 1 : target.toIndex;
             if (landing === active.item.index) return; // Dropped where it already sits.
@@ -1094,10 +1085,6 @@ function TodoRow({
     setDraft(next);
   };
 
-  const seedTitleEdit = (text: string) => {
-    setDraftSync(taskDisplayTitle(text));
-  };
-
   // Idempotent: onSubmitEditing, onBlur, and panel actions can all call it, and
   // only the first call during an active title edit fires `todos.edit`.
   const commit = (): string => {
@@ -1189,7 +1176,7 @@ function TodoRow({
       prevPropNote.current = item.note;
       currentText.current = item.text;
       currentNote.current = item.note;
-      if (editingTitle) seedTitleEdit(item.text);
+      if (editingTitle) setDraftSync(taskDisplayTitle(item.text));
       setDraftNote(item.note);
     }
   }
@@ -1225,7 +1212,7 @@ function TodoRow({
     if (drag?.shouldIgnorePress()) return;
     committed.current = false;
     editingTitleRef.current = true;
-    seedTitleEdit(currentText.current);
+    setDraftSync(taskDisplayTitle(currentText.current));
     setEditingTitle(true);
   };
 
@@ -1736,6 +1723,9 @@ function TodoRow({
                 committed.current = true;
                 noteCommitted.current = true;
                 todos.remove(file, item.index, currentText.current);
+                // Rows are keyed by index, so the next task takes over this
+                // row: close the panel instead of leaving it open on that task.
+                collapsePanel();
               }}
             />
           </View>
@@ -3368,8 +3358,7 @@ export function contributeComposerPills(client: PluginClientContext) {
     syncAgent(next);
   };
 
-  const onData = () => syncAll();
-  dataListeners.add(onData);
+  dataListeners.add(syncAll);
   // Workspace archive/open events can change which file an agent resolves to.
   const offWorkspaceDir = subscribeWorkspaceDir(syncAll);
 
@@ -3442,7 +3431,7 @@ export function contributeComposerPills(client: PluginClientContext) {
     stopped = true;
     if (recheckPills === recheck) recheckPills = null;
     clearInterval(timer);
-    dataListeners.delete(onData);
+    dataListeners.delete(syncAll);
     offWorkspaceDir();
     releaseWorkspaceDir();
     lifetime.abort();

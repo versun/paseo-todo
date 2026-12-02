@@ -31,7 +31,7 @@ export default function contribute(server: PluginServerContext) {
   // one from the first RPC handler invocation. Until any client uses the
   // plugin, no reminders are armed — and the surfaces a user sets them in are
   // exactly what triggers the first RPC.
-  let stopScanner: (() => void) | null = null;
+  let stopScanner: (() => Promise<void>) | null = null;
   const ensureScanner = (paseo: PaseoApi) => {
     if (stopScanner) return;
     stopScanner = startReminderScanner({
@@ -60,8 +60,8 @@ export default function contribute(server: PluginServerContext) {
   server.handle(linkTodo, wrap(linkTodoHandler));
   server.handle(removeTodo, wrap(removeTodoHandler));
   server.handle(moveTodo, wrap(moveTodoHandler));
-  return () => {
-    stopScanner?.();
+  return async () => {
+    await stopScanner?.();
     stopScanner = null;
   };
 }

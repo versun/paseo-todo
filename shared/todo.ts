@@ -18,6 +18,7 @@ const todoFileSchema = z.object({
   workspaceId: z.string().nullable(),
   label: z.string(),
   path: z.string(),
+  canonicalPath: z.string(),
   items: z.array(todoItemSchema),
   /** Set when the file exists but could not be read; `items` is empty then. */
   error: z.string().optional(),
@@ -57,14 +58,11 @@ export function visibleTodoFiles(data: TodoListData): TodoFile[] {
   ];
 }
 
-/** The file a projectId writes to: the inbox file for `null` and `~` roots. */
 export function pathFor(data: TodoListData, projectId: string | null): string | undefined {
   return projectId === null
-    ? data.inbox.path
-    : (data.projects.find((file) => file.projectId === projectId)?.path ??
-        // Projects rooted at `~` (even via symlink) are not listed; their file
-        // is the inbox one.
-        (data.homeProjectIds.includes(projectId) ? data.inbox.path : undefined));
+    ? data.inbox.canonicalPath
+    : (data.projects.find((file) => file.projectId === projectId)?.canonicalPath ??
+        (data.homeProjectIds.includes(projectId) ? data.inbox.canonicalPath : undefined));
 }
 
 /** Returns `data` itself when no file changed, so no-ops keep query identity. */
@@ -90,7 +88,7 @@ export function updateFile(
   const path = pathFor(data, projectId);
   if (!path) return data;
   return mapFiles(data, (file) => {
-    if (file.path !== path) return file;
+    if (file.canonicalPath !== path) return file;
     const items = updater(file.items);
     if (items === file.items) return file;
     return { ...file, items: items.map((item, index) => ({ ...item, index })) };
@@ -114,18 +112,19 @@ export function moveInData(
     return updateFile(data, input.projectId, (items) => {
       const item = items.find((entry) => entry.index === input.index);
       if (!item) return items;
-      const at = input.toIndex > input.index ? input.toIndex - 1 : input.toIndex;
+      const to = Math.min(input.toIndex, items.length);
+      const at = to > input.index ? to - 1 : to;
       if (at === input.index) return items;
       const rest = items.filter((entry) => entry.index !== input.index);
-      rest.splice(Math.min(Math.max(at, 0), rest.length), 0, item);
+      rest.splice(Math.max(at, 0), 0, item);
       return rest;
     });
   }
-  const source = [data.inbox, ...data.projects].find((file) => file.path === fromPath);
+  const source = [data.inbox, ...data.projects].find((file) => file.canonicalPath === fromPath);
   const moved = source?.items.find((item) => item.index === input.index);
   if (!moved) return data;
   return mapFiles(data, (file) => {
-    if (file.path === fromPath) {
+    if (file.canonicalPath === fromPath) {
       return {
         ...file,
         items: file.items
@@ -133,7 +132,7 @@ export function moveInData(
           .map((item, index) => ({ ...item, index })),
       };
     }
-    if (file.path === toPath) {
+    if (file.canonicalPath === toPath) {
       const items = [...file.items];
       items.splice(Math.min(Math.max(input.toIndex, 0), items.length), 0, moved);
       return { ...file, items: items.map((item, index) => ({ ...item, index })) };
@@ -528,8 +527,8 @@ export function collectScheduledTodos(files: readonly TodoFile[]): ScheduledTodo
   const seenPaths = new Set<string>();
   const entries: ScheduledTodoEntry[] = [];
   for (const file of files) {
-    if (seenPaths.has(file.path)) continue;
-    seenPaths.add(file.path);
+    if (seenPaths.has(file.canonicalPath)) continue;
+    seenPaths.add(file.canonicalPath);
     for (const item of file.items) {
       if (item.done) continue;
       const reminder = parseReminder(item.text);
