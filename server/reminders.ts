@@ -5,10 +5,17 @@ import type { PluginNotifications } from "@getpaseo/plugin/server";
 import {
   formatReminderLabel,
   parseReminder,
-  stripReminder,
+  taskDisplayTitle,
   type TodoItem,
 } from "../shared/todo";
-import { parseItems, readText, resolveTodoTargets, type PaseoApiType } from "./todo";
+import {
+  canonicalTodoPath,
+  INBOX_FILE,
+  parseItems,
+  readText,
+  resolveTodoTargets,
+  type PaseoApi,
+} from "./todo";
 
 /** How long after the due moment a missed reminder may still fire (restart catch-up). */
 export const REMINDER_GRACE_MS = 24 * 60 * 60 * 1000;
@@ -70,7 +77,7 @@ export function scanReminderCandidates(
       if (reminder.dueAt > now) continue;
       const candidate: ReminderCandidate = {
         key,
-        title: stripReminder(item.text) || item.text,
+        title: taskDisplayTitle(item.text),
         rawText: item.text,
         dueAt: reminder.dueAt,
         path: file.path,
@@ -170,30 +177,39 @@ export async function runReminderScan(deps: {
   return { fired: firedCount, expired: scan.expired.length };
 }
 
-function reminderBody(candidate: ReminderCandidate, now: number): string {
+export function reminderBody(candidate: ReminderCandidate, now: number): string {
   const when = formatReminderLabel(candidate.dueAt, now);
   const overdue = now - candidate.dueAt;
   const suffix = overdue >= 60_000 ? ` · ${formatOverdue(overdue)} overdue` : "";
-  return `${candidate.projectLabel} · due ${when}${suffix}`;
+  return `${candidate.projectLabel} · ${when}${suffix}`;
 }
 
-async function collectTodoFiles(paseo: PaseoApiType) {
-  const targets = await resolveTodoTargets(paseo);
+export async function collectTodoFiles(paseo: PaseoApi) {
   const paths = new Map<string, string>();
-  paths.set(targets.inboxPath, "Inbox");
-  for (const project of targets.projects) paths.set(project.path, project.label);
-  const files: { label: string; path: string; items: TodoItem[] }[] = [];
-  await Promise.all(
+  try {
+    const targets = await resolveTodoTargets(paseo);
+    paths.set(targets.canonicalInboxPath, "Inbox");
+    for (const project of targets.projects) {
+      if (!paths.has(project.canonicalPath)) paths.set(project.canonicalPath, project.label);
+    }
+  } catch (error) {
+    // Inbox reminders do not depend on project enumeration; a daemon API
+    // failure must not silence them too.
+    console.error("[todo] reminder scan could not list projects", error);
+    paths.set(await canonicalTodoPath(INBOX_FILE), "Inbox");
+  }
+  const results = await Promise.all(
     [...paths.entries()].map(async ([path, label]) => {
       try {
-        files.push({ label, path, items: parseItems(await readText(path)) });
+        return { label, path, items: parseItems(await readText(path)) };
       } catch (error) {
         // One unreadable TODO.md must not silence every other reminder.
         console.error(`[todo] reminder scan could not read ${path}`, error);
+        return null;
       }
     }),
   );
-  return files;
+  return results.filter((file): file is NonNullable<typeof file> => file !== null);
 }
 
 export function defaultReminderStatePath(paseoHome: string): string {
@@ -207,7 +223,7 @@ export function defaultReminderStatePath(paseoHome: string): string {
  * starts), and every failure only delays the next pass by one interval.
  */
 export function startReminderScanner(deps: {
-  paseo: PaseoApiType;
+  paseo: PaseoApi;
   notifications: PluginNotifications;
   statePath: string;
   intervalMs?: number;

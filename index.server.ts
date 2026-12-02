@@ -13,7 +13,7 @@ import {
   PASEO_HOME,
   removeTodoHandler,
   toggleTodoHandler,
-  type PaseoApiType,
+  type PaseoApi,
 } from "./server/todo";
 import {
   addTodo,
@@ -32,7 +32,7 @@ export default function contribute(server: PluginServerContext) {
   // plugin, no reminders are armed — and the surfaces a user sets them in are
   // exactly what triggers the first RPC.
   let stopScanner: (() => void) | null = null;
-  const ensureScanner = (paseo: PaseoApiType) => {
+  const ensureScanner = (paseo: PaseoApi) => {
     if (stopScanner) return;
     stopScanner = startReminderScanner({
       paseo,
@@ -45,9 +45,9 @@ export default function contribute(server: PluginServerContext) {
   };
 
   const wrap = <Input, Output>(
-    handler: (input: Input, context: { paseo: PaseoApiType }) => Output,
+    handler: (input: Input, context: { paseo: PaseoApi }) => Output,
   ) =>
-    (input: Input, context: { paseo: PaseoApiType }): Output => {
+    (input: Input, context: { paseo: PaseoApi }): Output => {
       ensureScanner(context.paseo);
       return handler(input, context);
     };

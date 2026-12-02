@@ -7,7 +7,7 @@ import type {
   PluginWorkspacePanelProps,
 } from "@getpaseo/plugin/client";
 import { usePaseo, useRpc, useWorkspace } from "@getpaseo/plugin/client";
-import { Icon, ScrollView, SidebarRow, TextInput } from "@getpaseo/plugin/client/ui";
+import { Icon, Modal, ScrollView, SidebarRow, TextInput } from "@getpaseo/plugin/client/ui";
 import {
   useIsMutating,
   useMutation,
@@ -42,13 +42,18 @@ import {
 } from "react-native";
 import {
   addTodo,
+  bucketScheduledTodos,
+  buildCalendarMonth,
+  collectScheduledTodos,
   computeDropTarget,
   createHorizontalDragScroll,
   createLongPressDrag,
+  defaultReminderTimeForDate,
   editTodo,
   eventPoint,
-  formatReminderInput,
+  formatCalendarMonthTitle,
   formatReminderLabel,
+  formatTimeHHMM,
   linkTodo,
   listTodos,
   localDueAt,
@@ -56,14 +61,20 @@ import {
   moveInData,
   moveTodo,
   normalizeNoteText,
+  normalizeReminderDueAt,
   normalizeTaskText,
   noteTodo,
   parseReminder,
-  parseReminderInput,
-  removeTodo,
+  parseTimeInput,
+  reminderQuickPresets,
   reminderUrgency,
+  removeTodo,
+  replaceTaskTitle,
   setTaskReminder,
+  shiftCalendarMonth,
+  stepReminderTime,
   stripReminder,
+  taskDisplayTitle,
   toggleTodo,
   updateFile,
   visibleTodoFiles,
@@ -71,6 +82,7 @@ import {
   type ActiveDrop,
   type DragPointEvent,
   type DragZoneRect,
+  type ScheduledTodoEntry,
   type TodoFile,
   type TodoItem,
   type TodoListData,
@@ -85,7 +97,7 @@ const PANEL_GUTTER = 12;
 
 type TodoTheme = PluginScreenProps["theme"];
 type TodoTarget = Pick<TodoFile, "projectId" | "label">;
-type FilterMode = "all" | "inbox" | "projects";
+type FilterMode = "all" | "inbox" | "projects" | "reminders";
 type WorkspaceRef = { projectId: string; projectRootPath: string };
 type WorkspaceBinding = { id: string; label: string };
 
@@ -383,14 +395,48 @@ function useLatest<T>(value: T) {
   return ref;
 }
 
-/** A minute-granularity clock for reminder chips; colors/labels re-resolve as time passes. */
-function useNow(intervalMs = 30_000): number {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), intervalMs);
-    return () => clearInterval(timer);
-  }, [intervalMs]);
-  return now;
+const NOW_INTERVAL_MS = 30_000;
+let nowValue = Date.now();
+let nowTimer: ReturnType<typeof setInterval> | null = null;
+const nowListeners = new Set<() => void>();
+
+function subscribeNow(listener: () => void) {
+  if (nowListeners.size === 0) {
+    nowValue = Date.now();
+    nowTimer = setInterval(() => {
+      nowValue = Date.now();
+      notifyListeners(nowListeners, undefined, "clock");
+    }, NOW_INTERVAL_MS);
+  }
+  nowListeners.add(listener);
+  return () => {
+    nowListeners.delete(listener);
+    if (nowListeners.size === 0 && nowTimer !== null) {
+      clearInterval(nowTimer);
+      nowTimer = null;
+    }
+  };
+}
+
+const getNow = () => nowValue;
+
+/** Shared minute-granularity clock for reminder chips and schedules. */
+function useNow(enabled = true): number {
+  return useSyncExternalStore(enabled ? subscribeNow : noopSubscribe, getNow, getNow);
+}
+
+/**
+ * Whether the earliest of the chronologically sorted `entries` is already due.
+ * Re-renders the caller only when that flips, not on every clock tick.
+ */
+function useHasOverdue(entries: readonly ScheduledTodoEntry[]): boolean {
+  const earliest = entries[0]?.dueAt;
+  const isOverdue = () => earliest !== undefined && earliest <= nowValue;
+  return useSyncExternalStore(
+    earliest === undefined ? noopSubscribe : subscribeNow,
+    isOverdue,
+    isOverdue,
+  );
 }
 
 /** Polling pauses while a mutation is in flight so a poll cannot revert an optimistic edit. */
@@ -829,7 +875,7 @@ function TodoDragProvider({
                     },
                   ]}
                 >
-                  {stripReminder(drag.item.text) || drag.item.text}
+                  {taskDisplayTitle(drag.item.text)}
                 </Text>
               </Animated.View>
             ) : null}
@@ -849,16 +895,96 @@ export function TodoSidebarItem({ theme, currentScreen, openScreen }: PluginSide
       icon="ListTodo"
       active={currentScreen?.screenId === "todos"}
       onPress={() => openScreen({ screenId: "todos" })}
-      trailing={
-        count > 0 ? (
-          <View style={[styles.badge, { backgroundColor: theme.colors.surface2 }]}>
-            <Text style={[styles.badgeText, { color: theme.colors.foregroundMuted }]}>
-              {count}
-            </Text>
-          </View>
-        ) : undefined
-      }
+      trailing={count > 0 ? <CountBadge theme={theme} count={count} /> : undefined}
     />
+  );
+}
+
+/** Shared bordered card shell used by sections, modals, and empty states. */
+function Card({
+  theme,
+  style,
+  children,
+}: {
+  theme: TodoTheme;
+  style?: object;
+  children: ReactNode;
+}) {
+  return (
+    <View
+      style={[
+        styles.card,
+        { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+        style,
+      ]}
+    >
+      {children}
+    </View>
+  );
+}
+
+/** Small count pill shown next to section and group titles. */
+function CountBadge({
+  theme,
+  count,
+  danger = false,
+  foreground = false,
+}: {
+  theme: TodoTheme;
+  count: number;
+  danger?: boolean;
+  foreground?: boolean;
+}) {
+  return (
+    <View style={[styles.badge, { backgroundColor: theme.colors.surface2 }]}>
+      <Text
+        style={[
+          styles.badgeText,
+          {
+            color: danger
+              ? theme.colors.statusDanger
+              : foreground
+                ? theme.colors.foreground
+                : theme.colors.foregroundMuted,
+          },
+        ]}
+      >
+        {count}
+      </Text>
+    </View>
+  );
+}
+
+/** Shared small action button used in the expanded-row action bar. */
+function NoteActionButton({
+  theme,
+  icon,
+  label,
+  color,
+  accessibilityLabel,
+  onPress,
+}: {
+  theme: TodoTheme;
+  icon: string;
+  label: string;
+  color: string;
+  accessibilityLabel: string;
+  onPress: () => void;
+}) {
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={accessibilityLabel}
+      hitSlop={4}
+      onPress={onPress}
+      style={({ pressed }) => [
+        styles.noteActionButton,
+        pressed && { backgroundColor: theme.colors.surface2 },
+      ]}
+    >
+      <Icon name={icon} size={12} color={color} />
+      <Text style={[styles.rowActionText, { color }]}>{label}</Text>
+    </Pressable>
   );
 }
 
@@ -885,30 +1011,28 @@ function TodoRow({
   theme,
   file,
   group,
+  todos,
+  showSource = false,
+  draggable = true,
   currentWorkspace,
   onOpenWorkspace,
-  onToggle,
-  onEdit,
-  onSetNote,
-  onLink,
-  onRemove,
 }: {
   item: TodoItem;
   last: boolean;
   theme: TodoTheme;
   file: TodoFile;
   group: DragGroup;
+  todos: TodoActions;
+  /** Shows a subtle source badge when rows from multiple lists are combined (Reminders view). */
+  showSource?: boolean;
+  /** Disabled in chronological views where list-order drag targets do not apply. */
+  draggable?: boolean;
   currentWorkspace?: WorkspaceBinding;
   onOpenWorkspace?: (workspaceId: string) => void;
-  onToggle: (text: string) => void;
-  onEdit: (text: string, newText: string) => void;
-  onSetNote: (text: string, note: string) => void;
-  onLink: (text: string, workspace: WorkspaceBinding | null) => void;
-  onRemove: (text: string) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   const [editingTitle, setEditingTitle] = useState(false);
-  const [draft, setDraft] = useState(item.text);
+  const [draft, setDraft] = useState("");
   const [draftNote, setDraftNote] = useState(item.note);
   const [noteFocused, setNoteFocused] = useState(false);
   const [panelHeight, setPanelHeight] = useState(0);
@@ -918,6 +1042,10 @@ function TodoRow({
   const currentNote = useRef(item.note);
   const prevPropText = useRef(item.text);
   const prevPropNote = useRef(item.note);
+  // Synchronous mirrors for active inline title editing so back-to-back
+  // onSubmitEditing → onBlur (or same-tick changes) never commit twice.
+  const editingTitleRef = useRef(false);
+  const draftRef = useRef("");
   // The unmount cleanup sets this so an unmount blur (e.g. a removed row or
   // filter switch) can never fire a stale edit. Escape sets it too, so the
   // blur it triggers cancels the draft instead of committing it; focusing the
@@ -928,6 +1056,7 @@ function TodoRow({
   const noteInputRef = useRef<NativeTextInput>(null);
   const expandAnim = useRef(new Animated.Value(0)).current;
   const drag = useContext(TodoDragContext);
+  const openReminderPicker = useContext(ReminderPickerContext);
   const registerZone = drag?.register;
   const rowRef = useRef<View>(null);
   const zoneKey = `${file.projectId ?? "inbox"}|${group}|${item.index}`;
@@ -938,6 +1067,7 @@ function TodoRow({
   // can cancel a pending collapse without an extra render.
   const titleFocused = useRef(false);
   const noteFocusedRef = useRef(false);
+  const panelPressing = useRef(false);
   const collapseTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const boundWorkspaceId = item.workspaceId;
   const boundWorkspaceLabel = item.workspaceLabel ?? item.workspaceId;
@@ -948,25 +1078,94 @@ function TodoRow({
       onOpenWorkspace &&
       !boundWorkspaceArchived,
   );
-  const now = useNow();
   const reminder = useMemo(() => parseReminder(item.text), [item.text]);
-  const displayText = useMemo(
-    () => (reminder ? stripReminder(item.text) : item.text),
+  const now = useNow(reminder !== null);
+  const bareText = useMemo(
+    () => (reminder ? stripReminder(item.text) : ""),
     [item.text, reminder],
   );
+  const displayText = bareText || item.text;
+  const canRemoveReminder = bareText !== "";
+  const reminderLabel = reminder ? formatReminderLabel(reminder.dueAt, now) : "";
+  const reminderColor = reminder ? reminderChipColor(theme, reminder.dueAt, item.done, now) : "";
 
-  /** Commit any in-flight title edit first, then rewrite the reminder token in one edit. */
-  const applyReminder = (dueAt: number | null) => {
-    const base = commit();
-    const next = setTaskReminder(base, dueAt);
-    if (next === base) return;
-    currentText.current = next;
+  const setDraftSync = (next: string) => {
+    draftRef.current = next;
     setDraft(next);
-    onEdit(base, next);
+  };
+
+  const seedTitleEdit = (text: string) => {
+    setDraftSync(taskDisplayTitle(text));
+  };
+
+  // Idempotent: onSubmitEditing, onBlur, and panel actions can all call it, and
+  // only the first call during an active title edit fires `todos.edit`.
+  const commit = (): string => {
+    if (!editingTitleRef.current || committed.current) return currentText.current;
+    committed.current = true;
+    const prev = currentText.current;
+    const next = replaceTaskTitle(prev, draftRef.current);
+    if (next !== prev) {
+      currentText.current = next;
+      todos.edit(file, item.index, prev, next);
+      return next;
+    }
+    return prev;
+  };
+
+  const finishTitleEdit = (): string => {
+    titleFocused.current = false;
+    const text = commit();
+    if (editingTitleRef.current) {
+      editingTitleRef.current = false;
+      setEditingTitle(false);
+      titleInputRef.current?.blur();
+    }
+    return text;
+  };
+
+  const commitNote = () => {
+    if (noteCommitted.current) return;
+    noteCommitted.current = true;
+    const next = normalizeNoteText(draftNote);
+    if (next !== currentNote.current) {
+      currentNote.current = next;
+      todos.setNote(file, item.index, currentText.current, next);
+    }
+  };
+
+  // Commit both drafts and return the authoritative task text for the stale-guard.
+  const flushDrafts = (): string => {
+    const text = finishTitleEdit();
+    commitNote();
+    return text;
+  };
+
+  const applyReminder = (base: string, dueAt: number | null) => {
+    const next = setTaskReminder(base, dueAt);
+    if (!next || next === base) return;
+    if (currentText.current === base) currentText.current = next;
+    todos.edit(file, item.index, base, next);
+  };
+
+  const openTaskReminderModal = () => {
+    if (drag?.shouldIgnorePress()) return;
+    const base = expandedRef.current ? flushDrafts() : finishTitleEdit();
+    const current = parseReminder(base);
+    const bare = current ? stripReminder(base) : "";
+    openReminderPicker?.({
+      taskLabel: bare || base,
+      dueAt: current?.dueAt ?? null,
+      canRemove: bare !== "",
+      // This render's `applyReminder` pins file, index, and base, so if a poll
+      // shifts indices while the modal is open the server's stale-text guard
+      // rejects the edit instead of changing another row.
+      onSave: (dueAt) => applyReminder(base, dueAt),
+    });
   };
 
   useLayoutEffect(() => {
-    if (!registerZone) return;
+    if (!registerZone || !draggable) return;
     return registerZone(zoneKey, () => {
       const view = rowRef.current;
       const { file: zoneFile, group: zoneGroup, item: zoneItem } = zoneData.current;
@@ -974,7 +1173,7 @@ function TodoRow({
         ? { kind: "row", group: zoneGroup, file: zoneFile, item: zoneItem, view }
         : null;
     });
-  }, [registerZone, zoneKey]);
+  }, [registerZone, zoneKey, draggable]);
 
   // Props that differ from what this row last saw come from a poll, or from
   // this row's own optimistic commit echoing back. While a draft is dirty we
@@ -982,15 +1181,15 @@ function TodoRow({
   // whose props changed may now be a different task, and the server must
   // refuse the commit rather than rename the wrong one.
   if (item.text !== prevPropText.current || item.note !== prevPropNote.current) {
-    prevPropText.current = item.text;
-    prevPropNote.current = item.note;
     const dirty =
-      normalizeTaskText(draft) !== currentText.current ||
+      (editingTitle && normalizeTaskText(draft) !== taskDisplayTitle(currentText.current)) ||
       normalizeNoteText(draftNote) !== currentNote.current;
     if (!dirty) {
+      prevPropText.current = item.text;
+      prevPropNote.current = item.note;
       currentText.current = item.text;
       currentNote.current = item.note;
-      setDraft(item.text);
+      if (editingTitle) seedTitleEdit(item.text);
       setDraftNote(item.note);
     }
   }
@@ -1020,43 +1219,14 @@ function TodoRow({
     return () => animation.stop();
   }, [expanded, panelHeight, expandAnim]);
 
-  // Idempotent: onSubmitEditing, onBlur, and collapsing can all call it, and
-  // only the first call that sees a real change fires onEdit.
-  const commit = (): string => {
-    if (committed.current) return currentText.current;
-    const next = normalizeTaskText(draft);
-    const prev = currentText.current;
-    if (next && next !== prev) {
-      currentText.current = next;
-      onEdit(prev, next);
-      return next;
-    }
-    if (draft !== prev) setDraft(prev);
-    return prev;
-  };
-
-  const commitNote = () => {
-    if (noteCommitted.current) return;
-    noteCommitted.current = true;
-    const next = normalizeNoteText(draftNote);
-    if (next !== currentNote.current) {
-      currentNote.current = next;
-      onSetNote(currentText.current, next);
-    }
-  };
-
-  // Title taps edit only the title: they never open the details panel.
+  // Title taps edit only the clean title text; an existing reminder token is
+  // preserved automatically unless the user types a new `!YYYY-MM-DD` token.
   const beginTitleEdit = () => {
     if (drag?.shouldIgnorePress()) return;
     committed.current = false;
-    setDraft(currentText.current);
+    editingTitleRef.current = true;
+    seedTitleEdit(currentText.current);
     setEditingTitle(true);
-  };
-
-  const endTitleEdit = () => {
-    titleFocused.current = false;
-    commit();
-    setEditingTitle(false);
   };
 
   const cancelCollapse = () => {
@@ -1070,24 +1240,37 @@ function TodoRow({
   // keyboard goes away with the panel.
   const collapsePanel = () => {
     if (!expandedRef.current) return;
-    commit();
-    commitNote();
-    setEditingTitle(false);
-    titleFocused.current = false;
+    cancelCollapse();
+    panelPressing.current = false;
+    flushDrafts();
     noteFocusedRef.current = false;
-    titleInputRef.current?.blur();
     noteInputRef.current?.blur();
     setExpanded(false);
   };
 
   // The delay lets a press on a panel action (delete, unlink, …) resolve
-  // before the row re-renders; touches inside the panel cancel it outright.
+  // before the row re-renders; active presses inside the panel pause it so
+  // noteInput.onBlur (which fires after pointerdown) cannot collapse mid-click.
   const scheduleCollapse = () => {
     cancelCollapse();
+    if (panelPressing.current) return;
     collapseTimer.current = setTimeout(() => {
       collapseTimer.current = null;
-      if (!titleFocused.current && !noteFocusedRef.current) collapsePanel();
+      if (!titleFocused.current && !noteFocusedRef.current && !panelPressing.current) {
+        collapsePanel();
+      }
     }, COLLAPSE_DELAY_MS);
+  };
+
+  const beginPanelPress = () => {
+    panelPressing.current = true;
+    cancelCollapse();
+  };
+
+  const endPanelPress = () => {
+    if (!panelPressing.current) return;
+    panelPressing.current = false;
+    if (!titleFocused.current && !noteFocusedRef.current) scheduleCollapse();
   };
 
   const toggleExpanded = () => {
@@ -1095,13 +1278,9 @@ function TodoRow({
     if (expanded) {
       collapsePanel();
     } else {
-      if (editingTitle) {
-        commit();
-        setEditingTitle(false);
-        titleInputRef.current?.blur();
-      }
+      cancelCollapse();
+      finishTitleEdit();
       noteCommitted.current = false;
-      setDraft(currentText.current);
       setDraftNote(currentNote.current);
       setExpanded(true);
       // Focus the note so the panel owns focus; clicking anywhere outside
@@ -1111,7 +1290,7 @@ function TodoRow({
   };
 
   const armRowDrag = (event: DragPointEvent) => {
-    if (!drag || editingTitle) return;
+    if (!drag || !draggable || editingTitle) return;
     const point = eventPoint(event);
     if (point) drag.armDrag(zoneKey, point.x, point.y);
   };
@@ -1147,13 +1326,8 @@ function TodoRow({
           hitSlop={8}
           onPress={() => {
             if (drag?.shouldIgnorePress()) return;
-            const text = expanded || editingTitle ? commit() : currentText.current;
-            if (editingTitle) {
-              setEditingTitle(false);
-              titleInputRef.current?.blur();
-            }
-            if (expanded) commitNote();
-            onToggle(text);
+            const text = flushDrafts();
+            todos.toggle(file, item.index, text);
           }}
           style={styles.checkboxHit}
         >
@@ -1176,7 +1350,7 @@ function TodoRow({
             <TextInput
               ref={titleInputRef}
               value={draft}
-              onChangeText={setDraft}
+              onChangeText={setDraftSync}
               autoFocus
               multiline
               submitBehavior="blurAndSubmit"
@@ -1185,17 +1359,17 @@ function TodoRow({
                 titleFocused.current = true;
                 cancelCollapse();
               }}
-              onSubmitEditing={endTitleEdit}
+              onSubmitEditing={finishTitleEdit}
               onBlur={() => {
-                endTitleEdit();
+                finishTitleEdit();
                 scheduleCollapse();
               }}
               onKeyPress={({ nativeEvent }) => {
                 if (nativeEvent.key === "Escape") {
                   // Cancel: the blur must not commit the dirty draft.
                   committed.current = true;
-                  setDraft(currentText.current);
-                  titleInputRef.current?.blur();
+                  finishTitleEdit();
+                  scheduleCollapse();
                 }
               }}
               returnKeyType="done"
@@ -1223,8 +1397,32 @@ function TodoRow({
                   {displayText}
                 </Text>
               </Pressable>
-              {reminder ? (
-                <ReminderChip theme={theme} dueAt={reminder.dueAt} done={item.done} now={now} />
+              {reminder || showSource ? (
+                <View style={styles.itemMetaRow}>
+                  {reminder ? (
+                    <ReminderChip
+                      label={reminderLabel}
+                      color={reminderColor}
+                      onPress={openTaskReminderModal}
+                    />
+                  ) : null}
+                  {showSource ? (
+                    <View style={styles.itemSourceBadge}>
+                      <Icon
+                        name={file.projectId === null ? "Inbox" : "FolderGit2"}
+                        size={10}
+                        color={theme.colors.foregroundMuted}
+                      />
+                      <Text
+                        selectable={false}
+                        numberOfLines={1}
+                        style={[styles.itemSourceText, { color: theme.colors.foregroundMuted }]}
+                      >
+                        {file.label}
+                      </Text>
+                    </View>
+                  ) : null}
+                </View>
               ) : null}
               {item.note ? (
                 <Pressable
@@ -1325,13 +1523,13 @@ function TodoRow({
       >
         <View
           style={styles.rowPanel}
-          onTouchStart={cancelCollapse}
-          onTouchEnd={() => {
-            // A touch inside the panel that left nothing focused (e.g. blank
-            // space) counts as losing focus; action buttons still complete
-            // because their onPress fires before the collapse delay.
-            if (!titleFocused.current && !noteFocusedRef.current) scheduleCollapse();
-          }}
+          onPointerDown={beginPanelPress}
+          onPointerUp={endPanelPress}
+          onPointerCancel={endPanelPress}
+          onPointerLeave={endPanelPress}
+          onTouchStart={beginPanelPress}
+          onTouchEnd={endPanelPress}
+          onTouchCancel={endPanelPress}
           onLayout={(event) => {
             const height = event.nativeEvent.layout.height;
             if (height !== panelHeight) setPanelHeight(height);
@@ -1340,7 +1538,10 @@ function TodoRow({
           <TextInput
             ref={noteInputRef}
             value={draftNote}
-            onChangeText={setDraftNote}
+            onChangeText={(text) => {
+              noteCommitted.current = false;
+              setDraftNote(text);
+            }}
             multiline
             onFocus={() => {
               noteCommitted.current = false;
@@ -1373,138 +1574,170 @@ function TodoRow({
               },
             ]}
           />
-          <ReminderEditor theme={theme} dueAt={reminder?.dueAt ?? null} onSetReminder={applyReminder} />
-          <View pointerEvents="box-none" style={styles.noteActions}>
-            {boundWorkspaceId && boundWorkspaceLabel ? (
-              canOpenBoundWorkspace ? (
-                <View style={styles.noteLinkGroup}>
+          <View style={[styles.spacedRow, styles.noteActions]}>
+            <View style={styles.noteActionsLeft}>
+              {reminder ? (
+                <View
+                  style={[
+                    styles.noteLinkGroup,
+                    styles.noteReminderGroup,
+                    { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                  ]}
+                >
                   <Pressable
                     accessibilityRole="button"
-                    accessibilityLabel={`Open workspace ${boundWorkspaceLabel}`}
-                    hitSlop={4}
-                    onPress={() => {
-                      commit();
-                      commitNote();
-                      onOpenWorkspace!(boundWorkspaceId);
-                    }}
+                    accessibilityLabel={`Change reminder ${reminderLabel}`}
+                    hitSlop={{ top: 4, bottom: 4, left: 4, right: 0 }}
+                    onPress={openTaskReminderModal}
                     style={({ pressed }) => [
                       styles.noteActionButton,
-                      styles.noteLinkOpen,
+                      canRemoveReminder && styles.noteLinkOpen,
                       pressed && { backgroundColor: theme.colors.surface2 },
                     ]}
                   >
-                    <Icon name="Link2" size={12} color={theme.colors.accent} />
+                    <Icon name="Bell" size={12} color={reminderColor} />
                     <Text
                       numberOfLines={1}
-                      style={[
-                        styles.rowActionText,
-                        styles.noteLinkLabel,
-                        { color: theme.colors.accent },
+                      style={[styles.rowActionText, styles.noteLinkLabel, { color: reminderColor }]}
+                    >
+                      {reminderLabel}
+                    </Text>
+                  </Pressable>
+                  {canRemoveReminder ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel="Remove reminder"
+                      hitSlop={{ top: 4, bottom: 4, left: 2, right: 6 }}
+                      onPress={() => {
+                        applyReminder(flushDrafts(), null);
+                      }}
+                      style={({ pressed }) => [
+                        styles.noteUnlinkButton,
+                        pressed && { backgroundColor: theme.colors.surface2 },
                       ]}
                     >
-                      {boundWorkspaceLabel}
-                    </Text>
-                    <Icon name="ArrowUpRight" size={11} color={theme.colors.accent} />
-                  </Pressable>
+                      <Icon name="X" size={11} color={theme.colors.foregroundMuted} />
+                    </Pressable>
+                  ) : null}
+                </View>
+              ) : (
+                <NoteActionButton
+                  theme={theme}
+                  icon="Bell"
+                  label="Remind"
+                  color={theme.colors.foregroundMuted}
+                  accessibilityLabel={`Set reminder for ${displayText}`}
+                  onPress={openTaskReminderModal}
+                />
+              )}
+              {boundWorkspaceId && boundWorkspaceLabel ? (
+                canOpenBoundWorkspace ? (
+                  <View style={styles.noteLinkGroup}>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={`Open workspace ${boundWorkspaceLabel}`}
+                      hitSlop={4}
+                      onPress={() => {
+                        flushDrafts();
+                        onOpenWorkspace!(boundWorkspaceId);
+                      }}
+                      style={({ pressed }) => [
+                        styles.noteActionButton,
+                        styles.noteLinkOpen,
+                        pressed && { backgroundColor: theme.colors.surface2 },
+                      ]}
+                    >
+                      <Icon name="Link2" size={12} color={theme.colors.accent} />
+                      <Text
+                        numberOfLines={1}
+                        style={[
+                          styles.rowActionText,
+                          styles.noteLinkLabel,
+                          { color: theme.colors.accent },
+                        ]}
+                      >
+                        {boundWorkspaceLabel}
+                      </Text>
+                      <Icon name="ArrowUpRight" size={11} color={theme.colors.accent} />
+                    </Pressable>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={`Unlink workspace ${boundWorkspaceLabel}`}
+                      hitSlop={4}
+                      onPress={() => {
+                        todos.link(file, item.index, flushDrafts(), null);
+                      }}
+                      style={({ pressed }) => [
+                        styles.noteUnlinkButton,
+                        pressed && { backgroundColor: theme.colors.surface2 },
+                      ]}
+                    >
+                      <Icon name="X" size={11} color={theme.colors.foregroundMuted} />
+                    </Pressable>
+                  </View>
+                ) : (
                   <Pressable
                     accessibilityRole="button"
                     accessibilityLabel={`Unlink workspace ${boundWorkspaceLabel}`}
                     hitSlop={4}
                     onPress={() => {
-                      const text = commit();
-                      commitNote();
-                      onLink(text, null);
+                      todos.link(file, item.index, flushDrafts(), null);
                     }}
                     style={({ pressed }) => [
-                      styles.noteUnlinkButton,
+                      styles.noteActionButton,
+                      styles.noteLinkGroup,
                       pressed && { backgroundColor: theme.colors.surface2 },
                     ]}
                   >
+                    <Icon
+                      name={boundWorkspaceArchived ? "Archive" : "Link2"}
+                      size={12}
+                      color={
+                        boundWorkspaceArchived ? theme.colors.foregroundMuted : theme.colors.accent
+                      }
+                    />
+                    <Text
+                      numberOfLines={1}
+                      style={[
+                        styles.rowActionText,
+                        styles.noteLinkLabel,
+                        {
+                          color: boundWorkspaceArchived
+                            ? theme.colors.foregroundMuted
+                            : theme.colors.accent,
+                        },
+                      ]}
+                    >
+                      {boundWorkspaceLabel}
+                    </Text>
                     <Icon name="X" size={11} color={theme.colors.foregroundMuted} />
                   </Pressable>
-                </View>
-              ) : (
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={`Unlink workspace ${boundWorkspaceLabel}`}
-                  hitSlop={4}
+                )
+              ) : currentWorkspace ? (
+                <NoteActionButton
+                  theme={theme}
+                  icon="Link2"
+                  label="Link workspace"
+                  color={theme.colors.foregroundMuted}
+                  accessibilityLabel={`Link workspace ${currentWorkspace.label}`}
                   onPress={() => {
-                    const text = commit();
-                    commitNote();
-                    onLink(text, null);
+                    todos.link(file, item.index, flushDrafts(), currentWorkspace);
                   }}
-                  style={({ pressed }) => [
-                    styles.noteActionButton,
-                    styles.noteLinkGroup,
-                    pressed && { backgroundColor: theme.colors.surface2 },
-                  ]}
-                >
-                  <Icon
-                    name={boundWorkspaceArchived ? "Archive" : "Link2"}
-                    size={12}
-                    color={
-                      boundWorkspaceArchived ? theme.colors.foregroundMuted : theme.colors.accent
-                    }
-                  />
-                  <Text
-                    numberOfLines={1}
-                    style={[
-                      styles.rowActionText,
-                      styles.noteLinkLabel,
-                      {
-                        color: boundWorkspaceArchived
-                          ? theme.colors.foregroundMuted
-                          : theme.colors.accent,
-                      },
-                    ]}
-                  >
-                    {boundWorkspaceLabel}
-                  </Text>
-                  <Icon name="X" size={11} color={theme.colors.foregroundMuted} />
-                </Pressable>
-              )
-            ) : currentWorkspace ? (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={`Link workspace ${currentWorkspace.label}`}
-                hitSlop={4}
-                onPress={() => {
-                  const text = commit();
-                  commitNote();
-                  onLink(text, currentWorkspace);
-                }}
-                style={({ pressed }) => [
-                  styles.noteActionButton,
-                  pressed && { backgroundColor: theme.colors.surface2 },
-                ]}
-              >
-                <Icon name="Link2" size={12} color={theme.colors.foregroundMuted} />
-                <Text style={[styles.rowActionText, { color: theme.colors.foregroundMuted }]}>
-                  Link workspace
-                </Text>
-              </Pressable>
-            ) : (
-              <View />
-            )}
-            <Pressable
-              accessibilityRole="button"
+                />
+              ) : null}
+            </View>
+            <NoteActionButton
+              theme={theme}
+              icon="Trash2"
+              label="Delete"
+              color={theme.colors.statusDanger}
               accessibilityLabel={`Delete ${item.text}`}
-              hitSlop={4}
               onPress={() => {
                 committed.current = true;
                 noteCommitted.current = true;
-                onRemove(currentText.current);
+                todos.remove(file, item.index, currentText.current);
               }}
-              style={({ pressed }) => [
-                styles.noteActionButton,
-                pressed && { backgroundColor: theme.colors.surface2 },
-              ]}
-            >
-              <Icon name="Trash2" size={12} color={theme.colors.statusDanger} />
-              <Text style={[styles.rowActionText, { color: theme.colors.statusDanger }]}>
-                Delete
-              </Text>
-            </Pressable>
+            />
           </View>
         </View>
       </Animated.View>
@@ -1540,13 +1773,9 @@ function TodoRows({
       theme={theme}
       file={file}
       group={group}
+      todos={todos}
       currentWorkspace={currentWorkspace}
       onOpenWorkspace={onOpenWorkspace}
-      onToggle={(text) => todos.toggle(file, item.index, text)}
-      onEdit={(text, newText) => todos.edit(file, item.index, text, newText)}
-      onSetNote={(text, note) => todos.setNote(file, item.index, text, note)}
-      onLink={(text, workspace) => todos.link(file, item.index, text, workspace)}
-      onRemove={(text) => todos.remove(file, item.index, text)}
     />
   ));
 }
@@ -1637,11 +1866,7 @@ function TodoSection({
             </Text>
           </View>
           {openItems.length > 0 ? (
-            <View style={[styles.badge, { backgroundColor: theme.colors.surface2 }]}>
-              <Text style={[styles.badgeText, { color: theme.colors.foreground }]}>
-                {openItems.length}
-              </Text>
-            </View>
+            <CountBadge theme={theme} count={openItems.length} foreground />
           ) : (
             <Icon name="CheckCircle2" size={15} color={theme.colors.statusSuccess} />
           )}
@@ -1664,12 +1889,7 @@ function TodoSection({
       ) : total === 0 ? (
         <EmptyCard theme={theme} text="No tasks yet — add one above." />
       ) : (
-        <View
-          style={[
-            styles.card,
-            { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
-          ]}
-        >
+        <Card theme={theme}>
           <TodoRows
             items={openItems}
             file={file}
@@ -1723,220 +1943,624 @@ function TodoSection({
               ) : null}
             </View>
           ) : null}
-        </View>
+        </Card>
       )}
     </View>
   );
 }
 
-/** Clock chip shown under a task title when it carries a `!YYYY-MM-DD HH:mm` token. */
+type ReminderPickerRequest = {
+  taskLabel?: string;
+  dueAt: number | null;
+  canRemove?: boolean;
+  onSave: (dueAt: number | null) => void;
+};
+
+const ReminderPickerContext = createContext<((request: ReminderPickerRequest) => void) | null>(null);
+
+type UiTone = "accent" | "danger" | "warning" | "muted";
+
+function toneColor(theme: TodoTheme, tone: UiTone): string {
+  switch (tone) {
+    case "accent":
+      return theme.colors.accent;
+    case "danger":
+      return theme.colors.statusDanger;
+    case "warning":
+      return theme.colors.statusWarning;
+    default:
+      return theme.colors.foregroundMuted;
+  }
+}
+
+function reminderChipColor(theme: TodoTheme, dueAt: number, done: boolean, now: number): string {
+  if (done) return theme.colors.foregroundMuted;
+  const urgency = reminderUrgency(dueAt, now);
+  return toneColor(theme, urgency === "overdue" ? "danger" : urgency === "soon" ? "warning" : "muted");
+}
+
+/** Clickable reminder chip shown under a task title; tapping opens the scheduler directly. */
 function ReminderChip({
+  label,
+  color,
+  onPress,
+}: {
+  label: string;
+  color: string;
+  onPress?: () => void;
+}) {
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={`Reminder ${label}. Tap to edit`}
+      hitSlop={4}
+      onPress={onPress}
+      style={({ pressed }) => [styles.itemReminder, pressed && { opacity: 0.7 }]}
+    >
+      <Icon name="Bell" size={11} color={color} />
+      <Text selectable={false} style={[styles.itemReminderText, { color }]}>
+        {label}
+      </Text>
+    </Pressable>
+  );
+}
+
+const CALENDAR_WEEKDAYS = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"] as const;
+const CALENDAR_NAV_BUTTONS = [
+  { delta: -1, label: "Previous month", icon: "ChevronLeft" },
+  { delta: 1, label: "Next month", icon: "ChevronRight" },
+] as const;
+const REMINDER_QUICK_HOURS = [9, 12, 15, 18, 21] as const;
+const SCHEDULED_GROUPS = [
+  { key: "overdue", title: "Overdue", icon: "AlertCircle", tone: "danger" },
+  { key: "today", title: "Today", icon: "Sun", tone: "warning" },
+  { key: "upcoming", title: "Upcoming", icon: "CalendarDays", tone: "muted" },
+] as const;
+
+function calendarDayKey(year: number, month: number, day: number): number {
+  return year * 10_000 + month * 100 + day;
+}
+
+function seedReminderPicker(dueAt: number | null, now: number) {
+  const base = new Date(dueAt ?? now);
+  const year = base.getFullYear();
+  const month = base.getMonth() + 1;
+  const day = base.getDate();
+  const time =
+    dueAt !== null
+      ? { hour: base.getHours(), minute: base.getMinutes() }
+      : defaultReminderTimeForDate(year, month, day, now);
+  return { year, month, day, ...time, customized: dueAt !== null };
+}
+
+function ReminderPickerContent({
   theme,
-  dueAt,
-  done,
-  now,
+  request,
+  onClose,
 }: {
   theme: TodoTheme;
-  dueAt: number;
-  done: boolean;
-  now: number;
+  request: ReminderPickerRequest;
+  onClose: () => void;
 }) {
-  const urgency = reminderUrgency(dueAt, now);
-  const color = done
-    ? theme.colors.foregroundMuted
-    : urgency === "overdue"
-      ? theme.colors.statusDanger
-      : urgency === "soon"
-        ? theme.colors.statusWarning
-        : theme.colors.foregroundMuted;
-  return (
-    <View
-      accessibilityLabel={`Reminder due ${formatReminderLabel(dueAt, now)}`}
-      style={styles.itemReminder}
+  const [seed] = useState(() => {
+    const openedAt = Date.now();
+    return { openedAt, ...seedReminderPicker(request.dueAt, openedAt) };
+  });
+  const clockNow = useNow();
+  const now = Math.max(clockNow, seed.openedAt);
+
+  const [selectedDate, setSelectedDate] = useState({
+    year: seed.year,
+    month: seed.month,
+    day: seed.day,
+  });
+  const [viewMonth, setViewMonth] = useState({
+    year: seed.year,
+    month: seed.month,
+  });
+  const [time, setTime] = useState({ hour: seed.hour, minute: seed.minute });
+  const [timeDraft, setTimeDraft] = useState(() => formatTimeHHMM(seed.hour, seed.minute));
+  const timeDraftRef = useRef(timeDraft);
+  // Never read during render (only the calendar-day onPress consults it), so a
+  // ref avoids a re-render whenever the user first edits the time.
+  const timeCustomized = useRef(seed.customized);
+  const [timeInvalid, setTimeInvalid] = useState(false);
+
+  const setTimeDraftSync = (value: string) => {
+    timeDraftRef.current = value;
+    setTimeDraft(value);
+  };
+
+  const applyTime = (nextHour: number, nextMinute: number, customized = true) => {
+    setTime({ hour: nextHour, minute: nextMinute });
+    setTimeDraftSync(formatTimeHHMM(nextHour, nextMinute));
+    if (customized) timeCustomized.current = true;
+    setTimeInvalid(false);
+  };
+
+  const commitTimeDraft = (): { hour: number; minute: number } | null => {
+    const parsed = parseTimeInput(timeDraftRef.current);
+    if (!parsed) {
+      setTimeInvalid(true);
+      return null;
+    }
+    // Every valid draft already updated `time` as it was typed or applied, so
+    // only the draft's formatting is left to normalize.
+    setTimeDraftSync(formatTimeHHMM(parsed.hour, parsed.minute));
+    setTimeInvalid(false);
+    return parsed;
+  };
+
+  const saveAndClose = (dueAt: number | null) => {
+    if (dueAt === null || request.dueAt !== normalizeReminderDueAt(dueAt)) {
+      request.onSave(dueAt);
+    }
+    onClose();
+  };
+
+  const handleSave = () => {
+    const parsed = commitTimeDraft();
+    if (!parsed) return;
+    saveAndClose(
+      localDueAt(selectedDate.year, selectedDate.month, selectedDate.day, parsed.hour, parsed.minute),
+    );
+  };
+
+  const presets = useMemo(() => reminderQuickPresets(now), [now]);
+  const weeks = useMemo(() => {
+    const cells = buildCalendarMonth(viewMonth.year, viewMonth.month);
+    return Array.from({ length: cells.length / 7 }, (_, i) => cells.slice(i * 7, (i + 1) * 7));
+  }, [viewMonth.year, viewMonth.month]);
+
+  const todayDate = new Date(now);
+  const today = {
+    year: todayDate.getFullYear(),
+    month: todayDate.getMonth() + 1,
+    day: todayDate.getDate(),
+  };
+  const todayKey = calendarDayKey(today.year, today.month, today.day);
+  const selectedKey = calendarDayKey(selectedDate.year, selectedDate.month, selectedDate.day);
+  const viewingCurrentMonth = viewMonth.year === today.year && viewMonth.month === today.month;
+
+  const renderTimeStepButton = (direction: -1 | 1) => (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={direction < 0 ? "15 minutes earlier" : "15 minutes later"}
+      hitSlop={4}
+      onPress={() => {
+        const next = stepReminderTime(time.hour, time.minute, direction);
+        applyTime(next.hour, next.minute);
+      }}
+      style={({ pressed }) => [
+        styles.timeStepButton,
+        {
+          backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface0,
+          borderColor: theme.colors.border,
+        },
+      ]}
     >
-      <Icon name="AlarmClock" size={11} color={color} />
-      <Text selectable={false} style={[styles.itemReminderText, { color }]}>
-        {formatReminderLabel(dueAt, now)}
-      </Text>
+      <Icon
+        name={direction < 0 ? "Minus" : "Plus"}
+        size={12}
+        color={theme.colors.foregroundMuted}
+      />
+    </Pressable>
+  );
+
+  return (
+    <Modal.Content contentContainerStyle={styles.reminderModalContent}>
+      {request.taskLabel ? (
+        <Text
+          numberOfLines={1}
+          style={[styles.reminderModalTask, { color: theme.colors.foregroundMuted }]}
+        >
+          {request.taskLabel}
+        </Text>
+      ) : null}
+
+      <Card theme={theme}>
+        {presets.map((preset, idx) => {
+          const selected = request.dueAt === preset.dueAt;
+          return (
+            <Pressable
+              key={preset.id}
+              accessibilityRole="button"
+              accessibilityLabel={`${preset.label}, ${preset.hint}`}
+              onPress={() => saveAndClose(preset.dueAt)}
+              style={({ pressed }) => [
+                styles.spacedRow,
+                styles.reminderPresetRow,
+                idx < presets.length - 1 && styles.divider,
+                {
+                  borderBottomColor: theme.colors.border,
+                  backgroundColor: pressed ? theme.colors.surface2 : "transparent",
+                },
+              ]}
+            >
+              <View style={styles.reminderPresetLeft}>
+                <Icon name={preset.icon} size={15} color={toneColor(theme, preset.tone)} />
+                <Text style={[styles.reminderPresetLabel, { color: theme.colors.foreground }]}>
+                  {preset.label}
+                </Text>
+              </View>
+              <View style={styles.reminderInlineRow}>
+                <Text style={[styles.reminderPresetHint, { color: theme.colors.foregroundMuted }]}>
+                  {preset.hint}
+                </Text>
+                {selected ? <Icon name="Check" size={13} color={theme.colors.accent} /> : null}
+              </View>
+            </Pressable>
+          );
+        })}
+      </Card>
+
+      <Card theme={theme}>
+        <View style={styles.calendarSection}>
+          <View style={[styles.spacedRow, styles.calendarHeader]}>
+            <Text style={[styles.calendarMonthTitle, { color: theme.colors.foreground }]}>
+              {formatCalendarMonthTitle(viewMonth.year, viewMonth.month)}
+            </Text>
+            <View style={styles.calendarNav}>
+              {!viewingCurrentMonth ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Jump to current month"
+                  hitSlop={4}
+                  onPress={() => setViewMonth({ year: today.year, month: today.month })}
+                  style={({ pressed }) => [
+                    styles.calendarTodayButton,
+                    {
+                      backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface0,
+                      borderColor: theme.colors.border,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={[styles.reminderPillText, { color: theme.colors.foregroundMuted }]}
+                  >
+                    Today
+                  </Text>
+                </Pressable>
+              ) : null}
+              {CALENDAR_NAV_BUTTONS.map(({ delta, label, icon }) => (
+                <Pressable
+                  key={icon}
+                  accessibilityRole="button"
+                  accessibilityLabel={label}
+                  hitSlop={4}
+                  onPress={() =>
+                    setViewMonth((prev) => shiftCalendarMonth(prev.year, prev.month, delta))
+                  }
+                  style={({ pressed }) => [
+                    styles.calendarNavButton,
+                    { backgroundColor: pressed ? theme.colors.surface2 : "transparent" },
+                  ]}
+                >
+                  <Icon name={icon} size={15} color={theme.colors.foregroundMuted} />
+                </Pressable>
+              ))}
+            </View>
+          </View>
+
+          <View style={styles.calendarRow}>
+            {CALENDAR_WEEKDAYS.map((weekday) => (
+              <View key={weekday} style={styles.calendarCell}>
+                <Text
+                  selectable={false}
+                  style={[styles.calendarWeekday, { color: theme.colors.foregroundMuted }]}
+                >
+                  {weekday}
+                </Text>
+              </View>
+            ))}
+          </View>
+
+          {weeks.map((week, rowIdx) => (
+            <View key={`${viewMonth.year}-${viewMonth.month}-${rowIdx}`} style={styles.calendarRow}>
+              {week.map((cell) => {
+                const cellKey = calendarDayKey(cell.year, cell.month, cell.day);
+                const isSelected = cellKey === selectedKey;
+                const isToday = cellKey === todayKey;
+                const isPast = cellKey < todayKey;
+                return (
+                  <View key={cellKey} style={styles.calendarCell}>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: isSelected }}
+                      accessibilityLabel={`${cell.year}-${cell.month}-${cell.day}`}
+                      onPress={() => {
+                        setSelectedDate({ year: cell.year, month: cell.month, day: cell.day });
+                        if (!cell.inMonth) setViewMonth({ year: cell.year, month: cell.month });
+                        if (!timeCustomized.current) {
+                          const resolved = defaultReminderTimeForDate(
+                            cell.year,
+                            cell.month,
+                            cell.day,
+                            now,
+                          );
+                          applyTime(resolved.hour, resolved.minute, false);
+                        }
+                      }}
+                      style={({ pressed }) => [
+                        styles.calendarDayButton,
+                        isSelected
+                          ? { backgroundColor: theme.colors.accent }
+                          : isToday
+                            ? {
+                                borderWidth: 1,
+                                borderColor: theme.colors.accent,
+                                backgroundColor: pressed ? theme.colors.surface2 : "transparent",
+                              }
+                            : pressed
+                              ? { backgroundColor: theme.colors.surface2 }
+                              : null,
+                      ]}
+                    >
+                      <Text
+                        selectable={false}
+                        style={[
+                          styles.calendarDayText,
+                          {
+                            color: isSelected
+                              ? theme.colors.accentForeground
+                              : isToday
+                                ? theme.colors.accent
+                                : theme.colors.foreground,
+                            fontWeight: isSelected || isToday ? "600" : "400",
+                            opacity: isSelected ? 1 : !cell.inMonth ? 0.35 : isPast ? 0.45 : 1,
+                          },
+                        ]}
+                      >
+                        {cell.day}
+                      </Text>
+                    </Pressable>
+                  </View>
+                );
+              })}
+            </View>
+          ))}
+        </View>
+
+        <View style={[styles.timeSection, { borderTopColor: theme.colors.border }]}>
+          <View style={styles.spacedRow}>
+            <View style={styles.reminderPresetLeft}>
+              <Icon
+                name="Clock"
+                size={14}
+                color={timeInvalid ? theme.colors.statusDanger : theme.colors.foregroundMuted}
+              />
+              <Text
+                style={[
+                  styles.reminderPresetLabel,
+                  { color: timeInvalid ? theme.colors.statusDanger : theme.colors.foreground },
+                ]}
+              >
+                {timeInvalid ? "Invalid time" : "Time"}
+              </Text>
+            </View>
+            <View style={styles.reminderInlineRow}>
+              {renderTimeStepButton(-1)}
+              <TextInput
+                value={timeDraft}
+                onChangeText={(text) => {
+                  setTimeDraftSync(text);
+                  const parsed = parseTimeInput(text);
+                  if (parsed) {
+                    setTime(parsed);
+                    timeCustomized.current = true;
+                  }
+                  setTimeInvalid(false);
+                }}
+                onBlur={commitTimeDraft}
+                onSubmitEditing={handleSave}
+                keyboardType="numbers-and-punctuation"
+                returnKeyType="done"
+                maxLength={7}
+                selectTextOnFocus
+                accessibilityLabel="Reminder time in HH:mm"
+                style={[
+                  styles.timeInput,
+                  {
+                    color: theme.colors.foreground,
+                    backgroundColor: theme.colors.surface0,
+                    borderColor: timeInvalid ? theme.colors.statusDanger : theme.colors.border,
+                  },
+                ]}
+              />
+              {renderTimeStepButton(1)}
+            </View>
+          </View>
+
+          <View style={styles.reminderInlineRow}>
+            {REMINDER_QUICK_HOURS.map((slotHour) => {
+              const label = formatTimeHHMM(slotHour, 0);
+              const active = time.hour === slotHour && time.minute === 0 && !timeInvalid;
+              return (
+                <Pressable
+                  key={slotHour}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: active }}
+                  accessibilityLabel={`Set time to ${label}`}
+                  onPress={() => applyTime(slotHour, 0)}
+                  style={({ pressed }) => [
+                    styles.quickTimePill,
+                    {
+                      backgroundColor: active || pressed ? theme.colors.surface2 : theme.colors.surface0,
+                      borderColor: active ? theme.colors.accent : theme.colors.border,
+                    },
+                  ]}
+                >
+                  <Text
+                    selectable={false}
+                    style={[
+                      styles.reminderPillText,
+                      { color: active ? theme.colors.accent : theme.colors.foregroundMuted },
+                    ]}
+                  >
+                    {label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+        </View>
+      </Card>
+
+      <View style={[styles.spacedRow, styles.reminderModalFooter]}>
+        {request.dueAt !== null && request.canRemove !== false ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Remove reminder"
+            onPress={() => saveAndClose(null)}
+            style={({ pressed }) => [
+              styles.reminderRemoveButton,
+              pressed && { backgroundColor: theme.colors.surface2 },
+            ]}
+          >
+            <Icon name="Trash2" size={13} color={theme.colors.statusDanger} />
+            <Text style={[styles.reminderRemoveText, { color: theme.colors.statusDanger }]}>
+              Remove
+            </Text>
+          </Pressable>
+        ) : (
+          <View style={styles.reminderPreview}>
+            <Icon name="Bell" size={12} color={theme.colors.foregroundMuted} />
+            <Text
+              numberOfLines={1}
+              style={[styles.reminderPreviewText, { color: theme.colors.foregroundMuted }]}
+            >
+              {formatReminderLabel(
+                localDueAt(
+                  selectedDate.year,
+                  selectedDate.month,
+                  selectedDate.day,
+                  time.hour,
+                  time.minute,
+                ),
+                now,
+              )}
+            </Text>
+          </View>
+        )}
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Save reminder"
+          onPress={handleSave}
+          style={({ pressed }) => [
+            styles.reminderSaveButton,
+            {
+              backgroundColor: theme.colors.accent,
+              opacity: pressed ? 0.85 : 1,
+            },
+          ]}
+        >
+          <Text style={[styles.reminderSaveText, { color: theme.colors.accentForeground }]}>
+            Save
+          </Text>
+        </Pressable>
+      </View>
+    </Modal.Content>
+  );
+}
+
+function ReminderPickerProvider({
+  theme,
+  children,
+}: {
+  theme: TodoTheme;
+  children: ReactNode;
+}) {
+  const [session, setSession] = useState<{ id: number; request: ReminderPickerRequest } | null>(
+    null,
+  );
+  const nextId = useRef(0);
+  const open = useCallback(
+    (request: ReminderPickerRequest) => setSession({ id: ++nextId.current, request }),
+    [],
+  );
+  const close = useCallback(() => setSession(null), []);
+  return (
+    <ReminderPickerContext.Provider value={open}>
+      {children}
+      <Modal
+        title="Reminder"
+        icon={<Icon name="Bell" size={16} color={theme.colors.accent} />}
+        open={session !== null}
+        onOpenChange={(isOpen) => {
+          if (!isOpen) close();
+        }}
+      >
+        {session ? (
+          <ReminderPickerContent
+            key={session.id}
+            theme={theme}
+            request={session.request}
+            onClose={close}
+          />
+        ) : null}
+      </Modal>
+    </ReminderPickerContext.Provider>
+  );
+}
+
+type ScheduledViewProps = {
+  entries: readonly ScheduledTodoEntry[];
+  theme: TodoTheme;
+  todos: TodoActions;
+  onOpenWorkspace?: (workspaceId: string) => void;
+};
+
+/** One chronological group (Overdue / Today / Upcoming) inside the Reminders view. */
+function ScheduledGroupSection({
+  group: { title, icon, tone },
+  entries,
+  theme,
+  todos,
+  onOpenWorkspace,
+}: ScheduledViewProps & { group: (typeof SCHEDULED_GROUPS)[number] }) {
+  if (entries.length === 0) return null;
+  const iconColor = toneColor(theme, tone);
+  return (
+    <View style={styles.section}>
+      <View style={styles.scheduledGroupHeader}>
+        <Icon name={icon} size={14} color={iconColor} />
+        <Text
+          style={[
+            styles.scheduledGroupTitle,
+            { color: tone === "danger" ? theme.colors.statusDanger : theme.colors.foreground },
+          ]}
+        >
+          {title}
+        </Text>
+        <CountBadge theme={theme} count={entries.length} danger={tone === "danger"} />
+      </View>
+      <Card theme={theme}>
+        {entries.map((entry, idx) => (
+          <TodoRow
+            key={`${entry.file.path}|${entry.item.index}`}
+            item={entry.item}
+            last={idx === entries.length - 1}
+            theme={theme}
+            file={entry.file}
+            group="open"
+            todos={todos}
+            showSource
+            draggable={false}
+            onOpenWorkspace={onOpenWorkspace}
+          />
+        ))}
+      </Card>
     </View>
   );
 }
 
-/**
- * The reminder row of the expanded detail panel. Presets cover the common
- * cases (later today, tonight, tomorrow morning, next Monday); "Custom…"
- * accepts `YYYY-MM-DD[ HH:mm]` in local time. Setting or clearing rewrites
- * the task text through the normal edit mutation.
- */
-function ReminderEditor({
-  theme,
-  dueAt,
-  onSetReminder,
-}: {
-  theme: TodoTheme;
-  dueAt: number | null;
-  onSetReminder: (dueAt: number | null) => void;
-}) {
+/** The Reminders view. Owns the clock subscription so a tick re-buckets only this subtree. */
+function ScheduledView({ entries, ...rest }: ScheduledViewProps) {
   const now = useNow();
-  const [customOpen, setCustomOpen] = useState(false);
-  const [customDraft, setCustomDraft] = useState("");
-  const [customInvalid, setCustomInvalid] = useState(false);
-  const customInputRef = useRef<NativeTextInput>(null);
-
-  const presets = useMemo(() => {
-    const at = (hour: number, minute = 0, daysAhead = 0) => {
-      const base = new Date(now + daysAhead * 24 * 60 * 60 * 1000);
-      return localDueAt(base.getFullYear(), base.getMonth() + 1, base.getDate(), hour, minute);
-    };
-    const inOneHour = now + 60 * 60 * 1000;
-    const options = [{ label: "In 1 hour", dueAt: inOneHour }];
-    const tonight = at(18);
-    if (tonight - now > 30 * 60 * 1000) options.push({ label: "Tonight 18:00", dueAt: tonight });
-    options.push({ label: "Tomorrow 09:00", dueAt: at(9, 0, 1) });
-    const monday = new Date(now);
-    monday.setDate(monday.getDate() + ((8 - monday.getDay()) % 7 || 7));
-    options.push({
-      label: "Mon 09:00",
-      dueAt: localDueAt(monday.getFullYear(), monday.getMonth() + 1, monday.getDate(), 9),
-    });
-    return options;
-  }, [now]);
-
-  const submitCustom = () => {
-    const parsed = parseReminderInput(customDraft);
-    if (parsed === null) {
-      setCustomInvalid(true);
-      return;
-    }
-    setCustomInvalid(false);
-    setCustomOpen(false);
-    setCustomDraft("");
-    onSetReminder(parsed);
-  };
-
-  return (
-    <View style={styles.reminderEditor}>
-      <View style={styles.reminderChipsRow}>
-        {dueAt !== null ? (
-          <View
-            style={[
-              styles.reminderChip,
-              {
-                backgroundColor: theme.colors.surface2,
-                borderColor: theme.colors.border,
-              },
-            ]}
-          >
-            <Icon name="AlarmClock" size={11} color={theme.colors.accent} />
-            <Text style={[styles.reminderChipText, { color: theme.colors.foreground }]}>
-              {formatReminderLabel(dueAt, now)}
-            </Text>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Clear reminder"
-              hitSlop={6}
-              onPress={() => {
-                setCustomOpen(false);
-                onSetReminder(null);
-              }}
-            >
-              <Icon name="X" size={11} color={theme.colors.foregroundMuted} />
-            </Pressable>
-          </View>
-        ) : null}
-        {presets.map((preset) => {
-          const active = dueAt === preset.dueAt;
-          return (
-            <Pressable
-              key={preset.label}
-              accessibilityRole="button"
-              accessibilityState={{ selected: active }}
-              accessibilityLabel={`Remind ${preset.label}`}
-              onPress={() => {
-                setCustomOpen(false);
-                onSetReminder(preset.dueAt);
-              }}
-              style={({ pressed }) => [
-                styles.reminderChip,
-                {
-                  backgroundColor: active || pressed ? theme.colors.surface2 : theme.colors.surface0,
-                  borderColor: active ? theme.colors.accent : theme.colors.border,
-                },
-              ]}
-            >
-              <Text
-                style={[
-                  styles.reminderChipText,
-                  { color: active ? theme.colors.accent : theme.colors.foregroundMuted },
-                ]}
-              >
-                {preset.label}
-              </Text>
-            </Pressable>
-          );
-        })}
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="Set a custom reminder time"
-          accessibilityState={{ expanded: customOpen }}
-          onPress={() => {
-            if (customOpen) {
-              setCustomOpen(false);
-              setCustomInvalid(false);
-            } else {
-              setCustomDraft(dueAt !== null ? formatReminderInput(dueAt) : "");
-              setCustomInvalid(false);
-              setCustomOpen(true);
-              setTimeout(() => customInputRef.current?.focus(), 0);
-            }
-          }}
-          style={({ pressed }) => [
-            styles.reminderChip,
-            {
-              backgroundColor: customOpen || pressed ? theme.colors.surface2 : theme.colors.surface0,
-              borderColor: customOpen ? theme.colors.accent : theme.colors.border,
-            },
-          ]}
-        >
-          <Icon name="CalendarClock" size={11} color={theme.colors.foregroundMuted} />
-          <Text style={[styles.reminderChipText, { color: theme.colors.foregroundMuted }]}>
-            Custom…
-          </Text>
-        </Pressable>
-      </View>
-      {customOpen ? (
-        <View style={styles.reminderCustomRow}>
-          <TextInput
-            ref={customInputRef}
-            value={customDraft}
-            onChangeText={(text) => {
-              setCustomDraft(text);
-              if (customInvalid) setCustomInvalid(false);
-            }}
-            onSubmitEditing={submitCustom}
-            submitBehavior="submit"
-            returnKeyType="done"
-            placeholder="YYYY-MM-DD HH:mm"
-            placeholderTextColor={theme.colors.foregroundMuted}
-            accessibilityLabel="Custom reminder time"
-            style={[
-              styles.reminderCustomInput,
-              {
-                color: theme.colors.foreground,
-                backgroundColor: theme.colors.surface0,
-                borderColor: customInvalid ? theme.colors.statusDanger : theme.colors.border,
-              },
-            ]}
-          />
-          {customInvalid ? (
-            <Text style={[styles.reminderCustomError, { color: theme.colors.statusDanger }]}>
-              Use YYYY-MM-DD HH:mm (time optional)
-            </Text>
-          ) : null}
-        </View>
-      ) : null}
-    </View>
-  );
+  const scheduled = useMemo(() => bucketScheduledTodos(entries, now), [entries, now]);
+  return SCHEDULED_GROUPS.map((group) => (
+    <ScheduledGroupSection key={group.key} group={group} entries={scheduled[group.key]} {...rest} />
+  ));
 }
 
 function EmptyCard({
@@ -1949,12 +2573,7 @@ function EmptyCard({
   danger?: boolean;
 }) {
   return (
-    <View
-      style={[
-        styles.emptyCard,
-        { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
-      ]}
-    >
+    <Card theme={theme} style={styles.emptyCard}>
       <Text
         style={[
           styles.emptyText,
@@ -1963,7 +2582,7 @@ function EmptyCard({
       >
         {text}
       </Text>
-    </View>
+    </Card>
   );
 }
 
@@ -2170,16 +2789,63 @@ function TodoComposer({
   error: string | null;
 }) {
   const [draft, setDraft] = useState("");
+  const draftRef = useRef("");
+  const [pendingReminder, setPendingReminder] = useState<number | null>(null);
   const [focused, setFocused] = useState(false);
+  const inlineReminder = useMemo(() => parseReminder(draft), [draft]);
+  const activeReminder = inlineReminder?.dueAt ?? pendingReminder;
+  const now = useNow(pendingReminder !== null);
+  const openReminderPicker = useContext(ReminderPickerContext);
   const hasDraft = normalizeTaskText(draft) !== "";
+  const pendingLabel = pendingReminder !== null ? formatReminderLabel(pendingReminder, now) : "";
+  const pendingColor =
+    pendingReminder !== null ? reminderChipColor(theme, pendingReminder, false, now) : "";
+
+  const setDraftSync = (text: string) => {
+    draftRef.current = text;
+    setDraft(text);
+  };
+
+  const handleDraftChange = (text: string) => {
+    setDraftSync(text);
+    // Typing an explicit inline token supersedes any picker-attached reminder
+    // so deleting the token later never resurrects a stale pending pill.
+    if (pendingReminder !== null && parseReminder(text) !== null) {
+      setPendingReminder(null);
+    }
+  };
 
   // Clear right away (the add is optimistic) and keep the input editable, so
-  // focus stays for the next task. Restore the text if the add fails.
+  // focus stays for the next task. Restore the text/reminder if the add fails
+  // and the user hasn't started typing a replacement task.
   const submit = () => {
-    const text = normalizeTaskText(draft);
-    if (!text) return;
-    setDraft("");
-    onAdd(target.projectId, text).catch(() => setDraft((current) => current || text));
+    const raw = normalizeTaskText(draftRef.current);
+    if (!raw) return;
+    const attached = parseReminder(raw) ? null : pendingReminder;
+    const text = attached !== null ? setTaskReminder(raw, attached) : raw;
+    setDraftSync("");
+    setPendingReminder(null);
+    onAdd(target.projectId, text).catch(() => {
+      if (draftRef.current) return;
+      setDraftSync(raw);
+      if (attached !== null) setPendingReminder((current) => current ?? attached);
+    });
+  };
+
+  const openComposerReminder = () => {
+    const bare = stripReminder(normalizeTaskText(draftRef.current));
+    openReminderPicker?.({
+      taskLabel: bare || `New task in ${target.label}`,
+      dueAt: activeReminder,
+      onSave: (dueAt) => {
+        if (parseReminder(draftRef.current) !== null) {
+          setDraftSync(setTaskReminder(draftRef.current, dueAt));
+          setPendingReminder(null);
+        } else {
+          setPendingReminder(dueAt);
+        }
+      },
+    });
   };
 
   return (
@@ -2219,7 +2885,7 @@ function TodoComposer({
           />
           <TextInput
             value={draft}
-            onChangeText={setDraft}
+            onChangeText={handleDraftChange}
             onFocus={() => setFocused(true)}
             onBlur={() => setFocused(false)}
             onSubmitEditing={submit}
@@ -2230,6 +2896,26 @@ function TodoComposer({
             accessibilityLabel={`Add a todo to ${target.label}`}
             style={[styles.composerInput, { color: theme.colors.foreground }]}
           />
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={
+              activeReminder !== null ? "Change reminder" : "Add reminder"
+            }
+            hitSlop={4}
+            onPress={openComposerReminder}
+            style={({ pressed }) => [
+              styles.submitButton,
+              (activeReminder !== null || pressed) && {
+                backgroundColor: theme.colors.surface2,
+              },
+            ]}
+          >
+            <Icon
+              name="Bell"
+              size={14}
+              color={activeReminder !== null ? theme.colors.accent : theme.colors.foregroundMuted}
+            />
+          </Pressable>
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="Add todo"
@@ -2247,6 +2933,39 @@ function TodoComposer({
             />
           </Pressable>
         </View>
+
+        {pendingReminder !== null ? (
+          <View
+            style={[
+              styles.composerReminderPill,
+              {
+                backgroundColor: theme.colors.surface1,
+                borderColor: theme.colors.border,
+              },
+            ]}
+          >
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`Edit pending reminder ${pendingLabel}`}
+              hitSlop={{ top: 4, bottom: 4, left: 4, right: 0 }}
+              onPress={openComposerReminder}
+              style={styles.composerReminderLabelPress}
+            >
+              <Icon name="Bell" size={11} color={pendingColor} />
+              <Text style={[styles.itemReminderText, { color: pendingColor }]}>
+                {pendingLabel}
+              </Text>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Clear pending reminder"
+              hitSlop={{ top: 6, bottom: 6, left: 2, right: 6 }}
+              onPress={() => setPendingReminder(null)}
+            >
+              <Icon name="X" size={11} color={theme.colors.foregroundMuted} />
+            </Pressable>
+          </View>
+        ) : null}
 
         {error ? (
           <Text style={[styles.error, { color: theme.colors.statusDanger }]}>{error}</Text>
@@ -2305,16 +3024,18 @@ function TodoDragSurface({
   children: ReactNode;
 }) {
   return (
-    <TodoDragProvider
-      theme={theme}
-      onDrop={(source, to) =>
-        todos.move(source.file, source.item.index, source.item.text, to.file, to.toIndex)
-      }
-    >
-      <KeyboardAvoidingSurface style={[styles.fill, { backgroundColor: theme.colors.surface0 }]}>
-        {children}
-      </KeyboardAvoidingSurface>
-    </TodoDragProvider>
+    <ReminderPickerProvider theme={theme}>
+      <TodoDragProvider
+        theme={theme}
+        onDrop={(source, to) =>
+          todos.move(source.file, source.item.index, source.item.text, to.file, to.toIndex)
+        }
+      >
+        <KeyboardAvoidingSurface style={[styles.fill, { backgroundColor: theme.colors.surface0 }]}>
+          {children}
+        </KeyboardAvoidingSurface>
+      </TodoDragProvider>
+    </ReminderPickerProvider>
   );
 }
 
@@ -2324,22 +3045,37 @@ export function TodoScreen({ theme, layout, navigation }: PluginScreenProps) {
   const [targetProjectId, setTargetProjectId] = useState<string | null>(null);
   const { data } = todos;
 
-  const files = data ? [data.inbox, ...data.projects] : [];
+  const files = useMemo(() => (data ? [data.inbox, ...data.projects] : []), [data]);
+  const scheduledEntries = useMemo(() => collectScheduledTodos(files), [files]);
+  const hasOverdue = useHasOverdue(scheduledEntries);
   // The screen hides projects with no tasks; they stay in the composer's
   // target picker so the first add can still create their TODO.md.
-  const visibleFiles = (data ? visibleTodoFiles(data) : []).filter(
-    (file) => filter === "all" || (file.projectId === null) === (filter === "inbox"),
-  );
+  const visibleFiles =
+    data && filter !== "reminders"
+      ? visibleTodoFiles(data).filter(
+          (file) => filter === "all" || (file.projectId === null) === (filter === "inbox"),
+        )
+      : [];
+  const scheduledCount = scheduledEntries.length;
   const totalOpen = openCount(files);
   const totalItems = files.reduce((sum, file) => sum + file.items.length, 0);
-  const filters: { id: FilterMode; label: string; count: number }[] = [
+  const filters: { id: FilterMode; label: string; count: number; danger?: boolean }[] = [
     { id: "all", label: "All", count: totalOpen },
     { id: "inbox", label: "Inbox", count: data ? openCount([data.inbox]) : 0 },
     { id: "projects", label: "Projects", count: data ? openCount(data.projects) : 0 },
+    {
+      id: "reminders",
+      label: "Reminders",
+      count: scheduledCount,
+      danger: hasOverdue,
+    },
   ];
   // Falls back to Inbox when the chosen project disappears.
   const target = files.find((file) => file.projectId === targetProjectId) ?? INBOX_TARGET;
   const gutter = layout.compact ? 16 : 28;
+  const openWorkspace = navigation
+    ? (workspaceId: string) => navigation.openWorkspace({ workspaceId })
+    : undefined;
 
   return (
     <TodoDragSurface theme={theme} todos={todos}>
@@ -2391,7 +3127,13 @@ export function TodoScreen({ theme, layout, navigation }: PluginScreenProps) {
                       <Text
                         style={[
                           styles.filterTabCount,
-                          { color: active ? theme.colors.accent : theme.colors.foregroundMuted },
+                          {
+                            color: tab.danger
+                              ? theme.colors.statusDanger
+                              : active
+                                ? theme.colors.accent
+                                : theme.colors.foregroundMuted,
+                          },
                         ]}
                       >
                         {tab.count}
@@ -2413,16 +3155,28 @@ export function TodoScreen({ theme, layout, navigation }: PluginScreenProps) {
         </View>
 
         {data ? (
-          visibleFiles.length > 0 ? (
+          filter === "reminders" ? (
+            scheduledCount > 0 ? (
+              <ScheduledView
+                entries={scheduledEntries}
+                theme={theme}
+                todos={todos}
+                onOpenWorkspace={openWorkspace}
+              />
+            ) : (
+              <EmptyCard
+                theme={theme}
+                text="No reminders scheduled — tap the bell when adding or editing a task."
+              />
+            )
+          ) : visibleFiles.length > 0 ? (
             visibleFiles.map((file) => (
               <TodoSection
                 key={file.projectId ?? "inbox"}
                 file={file}
                 theme={theme}
                 todos={todos}
-                onOpenWorkspace={
-                  navigation ? (workspaceId) => navigation.openWorkspace({ workspaceId }) : undefined
-                }
+                onOpenWorkspace={openWorkspace}
               />
             ))
           ) : (
@@ -2480,55 +3234,52 @@ function WorkspaceTodoPillPopover({
     : undefined;
 
   return (
-    <View style={styles.popover}>
-      {file && openItems.length > 0 ? (
-        <View
-          style={[
-            styles.card,
-            { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+    <ReminderPickerProvider theme={theme}>
+      <View style={styles.popover}>
+        {file && openItems.length > 0 ? (
+          <Card theme={theme}>
+            <TodoRows
+              items={openItems}
+              file={file}
+              group="open"
+              theme={theme}
+              todos={todos}
+              last
+              currentWorkspace={currentWorkspace}
+              onOpenWorkspace={(id) => {
+                close();
+                onOpenPanel(id);
+              }}
+            />
+          </Card>
+        ) : null}
+
+        {todos.error ? (
+          <Text style={[styles.error, { color: theme.colors.statusDanger }]}>{todos.error}</Text>
+        ) : null}
+
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Open TODO tab"
+          onPress={() => {
+            close();
+            onOpenPanel(workspaceId);
+          }}
+          style={({ pressed }) => [
+            styles.popoverSidebarButton,
+            {
+              backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface1,
+              borderColor: theme.colors.border,
+            },
           ]}
         >
-          <TodoRows
-            items={openItems}
-            file={file}
-            group="open"
-            theme={theme}
-            todos={todos}
-            last
-            currentWorkspace={currentWorkspace}
-            onOpenWorkspace={(id) => {
-              close();
-              onOpenPanel(id);
-            }}
-          />
-        </View>
-      ) : null}
-
-      {todos.error ? (
-        <Text style={[styles.error, { color: theme.colors.statusDanger }]}>{todos.error}</Text>
-      ) : null}
-
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel="Open TODO tab"
-        onPress={() => {
-          close();
-          onOpenPanel(workspaceId);
-        }}
-        style={({ pressed }) => [
-          styles.popoverSidebarButton,
-          {
-            backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface1,
-            borderColor: theme.colors.border,
-          },
-        ]}
-      >
-        <Icon name="PanelRight" size={14} color={theme.colors.foregroundMuted} />
-        <Text style={[styles.popoverSidebarButtonText, { color: theme.colors.foreground }]}>
-          Open TODO tab
-        </Text>
-      </Pressable>
-    </View>
+          <Icon name="PanelRight" size={14} color={theme.colors.foregroundMuted} />
+          <Text style={[styles.popoverSidebarButtonText, { color: theme.colors.foreground }]}>
+            Open TODO tab
+          </Text>
+        </Pressable>
+      </View>
+    </ReminderPickerProvider>
   );
 }
 
@@ -2795,6 +3546,8 @@ const styles = StyleSheet.create({
   filterBar: {
     flexDirection: "row",
     alignItems: "center",
+    flexWrap: "wrap",
+    maxWidth: "100%",
     padding: 3,
     borderRadius: 9,
     borderWidth: StyleSheet.hairlineWidth,
@@ -2886,8 +3639,6 @@ const styles = StyleSheet.create({
     overflow: "hidden",
   },
   emptyCard: {
-    borderRadius: 10,
-    borderWidth: StyleSheet.hairlineWidth,
     paddingHorizontal: 14,
     paddingVertical: 16,
     alignItems: "center",
@@ -2937,6 +3688,12 @@ const styles = StyleSheet.create({
     fontWeight: "500",
     flexShrink: 1,
   },
+  itemMetaRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 8,
+  },
   itemReminder: {
     flexDirection: "row",
     alignItems: "center",
@@ -2948,43 +3705,183 @@ const styles = StyleSheet.create({
     lineHeight: 15,
     fontWeight: "500",
   },
-  reminderEditor: {
-    marginTop: 8,
-    gap: 6,
-  },
-  reminderChipsRow: {
+  itemSourceBadge: {
     flexDirection: "row",
     alignItems: "center",
-    flexWrap: "wrap",
+    gap: 3,
+    maxWidth: 160,
+  },
+  itemSourceText: {
+    fontSize: 11,
+    lineHeight: 15,
+    flexShrink: 1,
+  },
+  scheduledGroupHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 7,
+    paddingHorizontal: 2,
+  },
+  scheduledGroupTitle: {
+    fontSize: 13.5,
+    fontWeight: "600",
+  },
+  reminderModalContent: {
+    padding: 16,
+    gap: 12,
+  },
+  reminderModalTask: {
+    fontSize: 12.5,
+    paddingHorizontal: 2,
+  },
+  reminderPresetRow: {
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    gap: 8,
+  },
+  reminderPresetLeft: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 9,
+  },
+  reminderInlineRow: {
+    flexDirection: "row",
+    alignItems: "center",
     gap: 6,
   },
-  reminderChip: {
+  reminderPresetLabel: {
+    fontSize: 13.5,
+    fontWeight: "500",
+  },
+  reminderPresetHint: {
+    fontSize: 12,
+  },
+  calendarSection: {
+    padding: 12,
+    gap: 6,
+  },
+  calendarHeader: {
+    marginBottom: 4,
+  },
+  calendarMonthTitle: {
+    fontSize: 13.5,
+    fontWeight: "600",
+    paddingLeft: 4,
+  },
+  calendarNav: {
     flexDirection: "row",
     alignItems: "center",
     gap: 4,
+  },
+  calendarTodayButton: {
     paddingHorizontal: 8,
     paddingVertical: 4,
-    borderRadius: 999,
+    borderRadius: 6,
     borderWidth: StyleSheet.hairlineWidth,
   },
-  reminderChipText: {
+  reminderPillText: {
     fontSize: 11.5,
     fontWeight: "500",
   },
-  reminderCustomRow: {
-    gap: 4,
+  calendarNavButton: {
+    width: 28,
+    height: 28,
+    borderRadius: 7,
+    alignItems: "center",
+    justifyContent: "center",
   },
-  reminderCustomInput: {
-    alignSelf: "flex-start",
-    minWidth: 180,
-    borderRadius: 8,
+  calendarRow: {
+    flexDirection: "row",
+    alignItems: "center",
+  },
+  calendarCell: {
+    flex: 1,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  calendarWeekday: {
+    fontSize: 11,
+    fontWeight: "500",
+    paddingVertical: 2,
+  },
+  calendarDayButton: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  calendarDayText: {
+    fontSize: 13,
+  },
+  timeSection: {
+    borderTopWidth: StyleSheet.hairlineWidth,
+    padding: 12,
+    gap: 10,
+  },
+  timeStepButton: {
+    width: 28,
+    height: 28,
+    borderRadius: 7,
     borderWidth: StyleSheet.hairlineWidth,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    fontSize: 12.5,
+    alignItems: "center",
+    justifyContent: "center",
   },
-  reminderCustomError: {
-    fontSize: 11.5,
+  timeInput: {
+    width: 60,
+    height: 28,
+    borderRadius: 7,
+    borderWidth: StyleSheet.hairlineWidth,
+    textAlign: "center",
+    fontSize: 13,
+    fontWeight: "600",
+    paddingHorizontal: 6,
+    paddingVertical: 0,
+  },
+  quickTimePill: {
+    flex: 1,
+    paddingVertical: 5,
+    borderRadius: 7,
+    borderWidth: StyleSheet.hairlineWidth,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  reminderModalFooter: {
+    gap: 10,
+    paddingTop: 2,
+  },
+  reminderPreview: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    flexShrink: 1,
+  },
+  reminderPreviewText: {
+    fontSize: 12,
+    fontWeight: "500",
+  },
+  reminderRemoveButton: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: 8,
+  },
+  reminderRemoveText: {
+    fontSize: 13,
+    fontWeight: "500",
+  },
+  reminderSaveButton: {
+    paddingHorizontal: 18,
+    paddingVertical: 8,
+    borderRadius: 8,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  reminderSaveText: {
+    fontSize: 13,
+    fontWeight: "600",
   },
   chevronButton: {
     alignItems: "center",
@@ -2998,27 +3895,33 @@ const styles = StyleSheet.create({
     paddingLeft: 40,
     paddingRight: 12,
     paddingBottom: 10,
+    gap: 8,
   },
   noteInput: {
-    minHeight: 96,
+    minHeight: 72,
     borderRadius: 8,
     borderWidth: StyleSheet.hairlineWidth,
     paddingHorizontal: 10,
     paddingTop: 8,
-    paddingBottom: 30,
+    paddingBottom: 8,
     fontSize: 12.5,
     lineHeight: 17,
     textAlignVertical: "top",
   },
   noteActions: {
-    position: "absolute",
-    left: 46,
-    right: 18,
-    bottom: 16,
+    gap: 8,
+  },
+  noteActionsLeft: {
     flexDirection: "row",
     alignItems: "center",
-    justifyContent: "space-between",
-    gap: 8,
+    flexWrap: "wrap",
+    flex: 1,
+    minWidth: 0,
+    gap: 6,
+  },
+  noteReminderGroup: {
+    borderRadius: 6,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   noteActionButton: {
     flexDirection: "row",
@@ -3179,6 +4082,22 @@ const styles = StyleSheet.create({
     flex: 1,
     fontSize: 13.5,
     paddingVertical: 2,
+  },
+  composerReminderPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    alignSelf: "flex-start",
+    gap: 6,
+    paddingLeft: 9,
+    paddingRight: 7,
+    paddingVertical: 4,
+    borderRadius: 999,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  composerReminderLabelPress: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
   },
   submitButton: {
     width: 28,

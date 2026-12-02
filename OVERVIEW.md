@@ -4,7 +4,7 @@ Requires Paseo 0.18.0 or later (reminders use the plugin notification API introd
 
 ## Where tasks appear
 
-- **TODO screen**: Aggregates Inbox and project lists with All, Inbox, and Projects filters, open counts, a progress bar, and target chips for adding tasks. The sidebar item displays the total open count.
+- **TODO screen**: Aggregates Inbox and project lists with All, Inbox, Projects, and Reminders filters, open counts, a progress bar, and target chips for adding tasks. The sidebar item displays the total open count.
 - **Explorer TODO tab**: Displays the current workspace's project list with an add field, even before `TODO.md` exists. Workspaces rooted at `~` use the Inbox list; workspaces rooted at `~/.paseo` have no list.
 - **Composer pill**: Shows `TODO · N` above the chat input whenever the project has open tasks, opening a popover to work through tasks or jump to the Explorer tab.
 - **`/todo [task]`**: Adds a task to the workspace's project list and opens the Explorer tab (run without an argument to open the tab).
@@ -22,8 +22,9 @@ Requires Paseo 0.18.0 or later (reminders use the plugin notification API introd
 
 - Add `!YYYY-MM-DD HH:mm` (time optional, defaults to 09:00) anywhere in a task, in the daemon's local time: `- [ ] Submit the report !2026-12-05 09:00`.
 - When a reminder comes due, the plugin sends a notification to your active desktop or web client, and as a mobile push when you are away. Tapping it opens the TODO screen.
-- Tasks with a reminder show a clock chip under the title: red once overdue, amber within 24 hours, muted otherwise.
-- The detail panel offers one-tap presets (in 1 hour, tonight, tomorrow morning, Monday morning) and a custom input; the token is plain text in the task, so you can also type or edit it directly.
+- Tasks with a reminder show a clickable bell chip under the title with relative dates (`Today 18:00`, `Tomorrow 09:00`, `Fri 15:00`), colored red once overdue, amber within 24 hours, and muted otherwise.
+- Tap the bell in the composer while adding a task, tap an existing reminder chip, or use **Remind** in the expanded details to open the reminder modal — with one-tap shortcuts (In 1 hour, This evening, Tomorrow, Next week), a month calendar, and quick/custom time controls.
+- Use the **Reminders** filter on the TODO screen to review all scheduled tasks grouped into Overdue, Today, and Upcoming.
 - Completed tasks never notify. Reminders fire once per task text; editing the text re-arms them. A daemon restart re-fires missed reminders within a 24-hour grace window, and the scanner starts once any client uses the plugin.
 
 ## Storage and safety

@@ -19,14 +19,12 @@ import {
   type TodoItem,
 } from "../shared/todo";
 
-type PaseoApi = PluginHandlerContext["paseo"];
-export type PaseoApiType = PaseoApi;
+export type PaseoApi = PluginHandlerContext["paseo"];
 type Project = Awaited<ReturnType<PaseoApi["projects"]["list"]>>["projects"][number];
 
 const HOME_DIR = resolve(homedir());
-const INBOX_FILE = join(HOME_DIR, "TODO.md");
-const PASEO_HOME = join(HOME_DIR, ".paseo");
-export { PASEO_HOME };
+export const INBOX_FILE = join(HOME_DIR, "TODO.md");
+export const PASEO_HOME = join(HOME_DIR, ".paseo");
 const CHECKBOX = /^(\s*[-*+]\s+\[)([ xX])(\]\s+)(.*?)$/;
 const WORKSPACE_LINK = /^\[([^\]]*)\]\(paseo:workspace:([^\s)]+)\)$/;
 const STALE_TASK = "This task changed on disk. Refresh and try again.";
@@ -255,7 +253,17 @@ function projectLabel(project: Project): string {
   return project.projectCustomName ?? project.projectDisplayName;
 }
 
-export type TodoTarget = { projectId: string; label: string; path: string };
+export type TodoTarget = {
+  projectId: string;
+  label: string;
+  path: string;
+  canonicalPath: string;
+};
+
+/** Resolve symlinks on the file itself when it exists, else on its parent directory. */
+export async function canonicalTodoPath(path: string): Promise<string> {
+  return realpath(path).catch(async () => join(await canonicalDir(dirname(path)), basename(path)));
+}
 
 /**
  * Every physical TODO.md the plugin cares about: the inbox plus one per valid
@@ -264,7 +272,7 @@ export type TodoTarget = { projectId: string; label: string; path: string };
  * alias them to the inbox. Shared by the list handler and the reminder scanner.
  */
 export async function resolveTodoTargets(paseo: PaseoApi): Promise<{
-  inboxPath: string;
+  canonicalInboxPath: string;
   projects: TodoTarget[];
   homeProjectIds: string[];
 }> {
@@ -273,22 +281,31 @@ export async function resolveTodoTargets(paseo: PaseoApi): Promise<{
     PROJECTS_TIMEOUT_MS,
     "Timed out listing projects",
   );
-  const { home, paseo: paseoHome } = await canonicalHomeDirs();
+  const [{ home, paseo: paseoHome }, canonicalInboxPath] = await Promise.all([
+    canonicalHomeDirs(),
+    canonicalTodoPath(INBOX_FILE),
+  ]);
   const classified = await Promise.all(
-    projects.map(async (project) => ({
-      project,
-      canonical: project.projectRootPath ? await canonicalDir(project.projectRootPath) : "",
-    })),
-  );
-  return {
-    inboxPath: INBOX_FILE,
-    projects: classified
-      .filter(({ canonical }) => canonical !== "" && canonical !== home && canonical !== paseoHome)
-      .map(({ project }) => ({
+    projects.map(async (project) => {
+      const root = project.projectRootPath;
+      const canonical = root ? await canonicalDir(root) : "";
+      if (canonical === "" || canonical === home || canonical === paseoHome) {
+        return { project, canonical, target: null };
+      }
+      const path = join(root, "TODO.md");
+      const target: TodoTarget = {
         projectId: project.projectId,
         label: projectLabel(project),
-        path: join(project.projectRootPath, "TODO.md"),
-      })),
+        path,
+        // Same rule as `canonicalTodoPath`, reusing the directory resolved above.
+        canonicalPath: await realpath(path).catch(() => join(canonical, "TODO.md")),
+      };
+      return { project, canonical, target };
+    }),
+  );
+  return {
+    canonicalInboxPath,
+    projects: classified.flatMap(({ target }) => (target ? [target] : [])),
     homeProjectIds: classified
       .filter(({ canonical }) => canonical === home)
       .map(({ project }) => project.projectId),
@@ -370,8 +387,8 @@ export async function listTodosHandler(
   // so one bad TODO.md cannot take down every other list.
   type FileItems = { items: TodoItem[]; error?: string };
   const reads = new Map<string, Promise<FileItems>>();
-  const loadItems = (path: string): Promise<FileItems> => {
-    let pending = reads.get(path);
+  const loadItems = (path: string, key: string): Promise<FileItems> => {
+    let pending = reads.get(key);
     if (!pending) {
       pending = readText(path)
         .then(
@@ -387,7 +404,7 @@ export async function listTodosHandler(
           }),
         )
         .catch((error: unknown): FileItems => ({ items: [], error: messageOf(error) }));
-      reads.set(path, pending);
+      reads.set(key, pending);
     }
     return pending;
   };
@@ -399,10 +416,10 @@ export async function listTodosHandler(
   });
 
   const [inboxLoad, projectFiles] = await Promise.all([
-    loadItems(INBOX_FILE),
+    loadItems(INBOX_FILE, targets.canonicalInboxPath),
     Promise.all(
       validProjects.map(async (target) => {
-        const loaded = await loadItems(target.path);
+        const loaded = await loadItems(target.path, target.canonicalPath);
         return {
           projectId: target.projectId,
           workspaceId: activeWorkspaceByProject.get(target.projectId) ?? null,
@@ -613,13 +630,9 @@ export async function moveTodoHandler(
       resolvePath(paseo, projectId),
       resolvePath(paseo, toProjectId),
     ]);
-    // Canonicalize the directory, not the file: realpath of a not-yet-created
-    // TODO.md would fail and hide that two project roots alias one directory.
-    const canonicalFile = async (path: string) =>
-      join(await canonicalDir(dirname(path)), basename(path));
     const [fromCanonical, toCanonical] = await Promise.all([
-      canonicalFile(fromPath),
-      canonicalFile(toPath),
+      canonicalTodoPath(fromPath),
+      canonicalTodoPath(toPath),
     ]);
     if (fromCanonical === toCanonical) {
       // Same file (possibly via project ids aliasing one path): plain reorder.

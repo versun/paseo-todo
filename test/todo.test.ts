@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -1133,13 +1134,25 @@ describe("workspace link", () => {
 
 
 const {
-  formatReminderInput,
+  bucketScheduledTodos,
+  buildCalendarMonth,
+  calendarDayDiff,
+  collectScheduledTodos,
+  defaultReminderTimeForDate,
+  formatCalendarMonthTitle,
   formatReminderLabel,
   formatReminderToken,
+  formatTimeHHMM,
+  localDueAt,
+  normalizeReminderDueAt,
   parseReminder,
-  parseReminderInput,
+  parseTimeInput,
+  reminderQuickPresets,
   reminderUrgency,
+  replaceTaskTitle,
   setTaskReminder,
+  shiftCalendarMonth,
+  stepReminderTime,
   stripReminder,
 } = await import("../shared/todo");
 
@@ -1147,7 +1160,6 @@ describe("reminder token parsing", () => {
   test("parses datetime and date-only tokens, date-only fires at 09:00", () => {
     const withTime = parseReminder("write report !2026-12-05 09:30");
     assert.ok(withTime);
-    assert.equal(withTime.dateOnly, false);
     assert.equal(withTime.token, "!2026-12-05 09:30");
     const due = new Date(withTime.dueAt);
     assert.equal(due.getFullYear(), 2026);
@@ -1158,7 +1170,6 @@ describe("reminder token parsing", () => {
 
     const dateOnly = parseReminder("write report !2026-12-05");
     assert.ok(dateOnly);
-    assert.equal(dateOnly.dateOnly, true);
     assert.equal(new Date(dateOnly.dueAt).getHours(), 9);
     assert.equal(new Date(dateOnly.dueAt).getMinutes(), 0);
   });
@@ -1171,61 +1182,251 @@ describe("reminder token parsing", () => {
     assert.equal(parseReminder("!2026-12-0"), null);
   });
 
-  test("rejects impossible dates and times instead of rolling over", () => {
+  test("rejects impossible dates and malformed times, and skips invalid tokens to find later valid ones", () => {
     assert.equal(parseReminder("x !2026-02-30 09:00"), null);
     assert.equal(parseReminder("x !2026-13-01 09:00"), null);
     assert.equal(parseReminder("x !2026-12-05 24:00"), null);
     assert.equal(parseReminder("x !2026-12-05 09:60"), null);
-    // Not a token: the trailing digit makes the minute three digits.
+    // Not a token: the trailing digit makes the minute three digits, or time is malformed.
     assert.equal(parseReminder("x !2026-12-05 09:001"), null);
+    assert.equal(parseReminder("x !2026-12-05 123:45"), null);
+    assert.equal(parseReminder("x !2026-12-05 9:x"), null);
+    assert.equal(parseReminder("x !2026-12-05 09:00:00"), null);
+    assert.equal(parseReminder("x !2026-12-05 09:00am"), null);
+    assert.equal(parseReminder("x !2026-12-05  09:00"), null);
+    // An invalid token earlier in the line must not hide a real reminder after it.
+    const second = parseReminder("x !2026-02-30 09:00 real !2026-12-05 14:15");
+    assert.ok(second);
+    assert.equal(second.dueAt, localDueAt(2026, 12, 5, 14, 15));
   });
 
-  test("stripReminder removes tokens and collapses whitespace", () => {
+  test("stripReminder removes only valid tokens and preserves unrelated spacing and invalid tokens", () => {
     assert.equal(stripReminder("write report !2026-12-05 09:30"), "write report");
     assert.equal(stripReminder("!2026-12-05 leading"), "leading");
     assert.equal(stripReminder("a !2026-12-05 b !2027-01-01 10:00 c"), "a b c");
-    assert.equal(stripReminder("plain task"), "plain task");
+    assert.equal(stripReminder("a !2026-12-05 !2026-12-06 b"), "a b");
+    assert.equal(stripReminder("!2026-12-05"), "");
+    assert.equal(stripReminder("a  !2026-12-05  b"), "a b");
+    assert.equal(stripReminder("plain  spaced   task"), "plain  spaced   task");
+    assert.equal(stripReminder("keep !2026-02-30 09:00 text"), "keep !2026-02-30 09:00 text");
+    assert.equal(
+      stripReminder("keep !2026-02-30 09:00 and !2026-12-05 10:00"),
+      "keep !2026-02-30 09:00 and",
+    );
   });
 
-  test("setTaskReminder appends, replaces, and clears", () => {
-    const bare = setTaskReminder("write report", Date.parse("2026-12-05T09:00:00"));
-    assert.equal(bare, `write report ${formatReminderToken(Date.parse("2026-12-05T09:00:00"))}`);
-    const replaced = setTaskReminder("write report !2020-01-01 08:00", Date.parse("2026-12-05T09:00:00"));
+  test("setTaskReminder appends, replaces, clears, and rounds sub-minute timestamps up", () => {
+    const exact = localDueAt(2026, 12, 5, 9, 0);
+    const bare = setTaskReminder("write report", exact);
+    assert.equal(bare, `write report ${formatReminderToken(exact)}`);
+    const replaced = setTaskReminder("write report !2020-01-01 08:00", exact);
     assert.equal(replaced, bare);
     assert.equal(setTaskReminder("write report !2020-01-01 08:00", null), "write report");
-    // Round trip: the token setTaskReminder writes parses back to the same minute.
+    // Sub-minute timestamps round up so a reminder never fires before requested.
+    assert.equal(normalizeReminderDueAt(exact + 1), exact + 60_000);
+    assert.equal(normalizeReminderDueAt(exact), exact);
+    assert.equal(
+      setTaskReminder("write report", exact + 15_000),
+      "write report !2026-12-05 09:01",
+    );
     const roundTrip = parseReminder(bare);
     assert.ok(roundTrip);
-    assert.equal(roundTrip.dueAt, Date.parse("2026-12-05T09:00:00"));
+    assert.equal(roundTrip.dueAt, exact);
   });
 
-  test("parseReminderInput accepts date and datetime, rejects garbage", () => {
-    assert.equal(parseReminderInput("2026-12-05 09:30"), Date.parse("2026-12-05T09:30:00"));
-    assert.equal(parseReminderInput("2026-12-05"), Date.parse("2026-12-05T09:00:00"));
-    assert.equal(parseReminderInput("2026-12-05T09:30"), Date.parse("2026-12-05T09:30:00"));
-    assert.equal(parseReminderInput("tomorrow"), null);
-    assert.equal(parseReminderInput("2026-02-30"), null);
-    assert.equal(parseReminderInput(""), null);
-    assert.equal(formatReminderInput(Date.parse("2026-12-05T09:30:00")), "2026-12-05 09:30");
-  });
-
-  test("formatReminderLabel shortens today, dates other days", () => {
-    const todayNine = Date.parse("2026-12-05T09:00:00");
-    const sameDayNoon = Date.parse("2026-12-05T12:00:00");
-    assert.equal(formatReminderLabel(todayNine, sameDayNoon), "09:00");
-    const nextDay = Date.parse("2026-12-06T09:00:00");
-    assert.equal(formatReminderLabel(nextDay, sameDayNoon), "12-6 09:00");
-    const nextYear = Date.parse("2027-01-01T09:00:00");
-    assert.equal(formatReminderLabel(nextYear, sameDayNoon), "2027-1-1 09:00");
+  test("formatReminderLabel produces Things/Todoist-style relative labels", () => {
+    // 2026-12-01 is Tuesday.
+    const now = localDueAt(2026, 12, 1, 14, 0);
+    assert.equal(formatReminderLabel(localDueAt(2026, 12, 1, 18, 0), now), "Today 18:00");
+    assert.equal(formatReminderLabel(localDueAt(2026, 12, 2, 9, 0), now), "Tomorrow 09:00");
+    assert.equal(formatReminderLabel(localDueAt(2026, 11, 30, 18, 30), now), "Yesterday 18:30");
+    assert.equal(formatReminderLabel(localDueAt(2026, 12, 4, 15, 0), now), "Fri 15:00");
+    assert.equal(formatReminderLabel(localDueAt(2026, 12, 15, 9, 0), now), "Dec 15 09:00");
+    assert.equal(formatReminderLabel(localDueAt(2027, 1, 5, 9, 0), now), "Jan 5, 2027 09:00");
   });
 
   test("reminderUrgency buckets overdue, soon, and future", () => {
-    const now = Date.parse("2026-12-05T09:00:00");
+    const now = localDueAt(2026, 12, 5, 9, 0);
     assert.equal(reminderUrgency(now - 1, now), "overdue");
     assert.equal(reminderUrgency(now, now), "overdue");
     assert.equal(reminderUrgency(now + 60_000, now), "soon");
     assert.equal(reminderUrgency(now + 24 * 60 * 60 * 1000, now), "soon");
     assert.equal(reminderUrgency(now + 24 * 60 * 60 * 1000 + 1, now), "future");
+  });
+  test("replaceTaskTitle preserves reminder tokens and avoids rewriting on no-op edits", () => {
+    // No-op edits must return the exact original string so date-only / leading / T tokens never re-arm.
+    assert.equal(replaceTaskTitle("Pay rent !2026-12-05", "Pay rent"), "Pay rent !2026-12-05");
+    assert.equal(
+      replaceTaskTitle("!2026-12-05 09:00 Pay rent", "Pay rent"),
+      "!2026-12-05 09:00 Pay rent",
+    );
+    assert.equal(
+      replaceTaskTitle("Pay rent !2026-12-05T09:00", "Pay rent"),
+      "Pay rent !2026-12-05T09:00",
+    );
+    // Changing the title keeps the existing token format intact.
+    assert.equal(replaceTaskTitle("Pay rent !2026-12-05", "Pay Q4 rent"), "Pay Q4 rent !2026-12-05");
+    // Typing a new valid reminder token replaces the preserved one.
+    assert.equal(
+      replaceTaskTitle("Pay rent !2026-12-05", "Pay rent !2026-12-06 14:00"),
+      "Pay rent !2026-12-06 14:00",
+    );
+    // Empty input reverts; plain and token-only tasks edit normally.
+    assert.equal(replaceTaskTitle("Pay rent !2026-12-05", "   "), "Pay rent !2026-12-05");
+    assert.equal(replaceTaskTitle("Plain task", "Updated task"), "Updated task");
+    assert.equal(replaceTaskTitle("!2026-12-05 09:00", "Named !2026-12-05 09:00"), "Named !2026-12-05 09:00");
+  });
+});
+
+describe("reminder picker calendar and time helpers", () => {
+  test("calendar grid builds Monday-first rows with accurate adjacent month padding", () => {
+    // December 2026 starts on Tuesday (1 leading Monday from Nov 30) and has 31 days -> 35 cells.
+    assert.equal(buildCalendarMonth(2026, 2).filter((c) => c.inMonth).length, 28);
+    assert.equal(buildCalendarMonth(2028, 2).filter((c) => c.inMonth).length, 29);
+    assert.equal(formatCalendarMonthTitle(2026, 12), "December 2026");
+    assert.deepEqual(shiftCalendarMonth(2026, 12, 1), { year: 2027, month: 1 });
+    assert.deepEqual(shiftCalendarMonth(2026, 1, -1), { year: 2025, month: 12 });
+
+    const cells = buildCalendarMonth(2026, 12);
+    assert.equal(cells.length, 35);
+    assert.deepEqual(cells[0], { year: 2026, month: 11, day: 30, inMonth: false });
+    assert.deepEqual(cells[1], { year: 2026, month: 12, day: 1, inMonth: true });
+    assert.deepEqual(cells[31], { year: 2026, month: 12, day: 31, inMonth: true });
+    assert.deepEqual(cells[34], { year: 2027, month: 1, day: 3, inMonth: false });
+  });
+
+  test("parseTimeInput and stepReminderTime handle flexible input and 15-minute stepping", () => {
+    assert.deepEqual(parseTimeInput("14:30"), { hour: 14, minute: 30 });
+    assert.deepEqual(parseTimeInput("9:05"), { hour: 9, minute: 5 });
+    assert.deepEqual(parseTimeInput("1430"), { hour: 14, minute: 30 });
+    assert.deepEqual(parseTimeInput("930"), { hour: 9, minute: 30 });
+    assert.deepEqual(parseTimeInput("9"), { hour: 9, minute: 0 });
+    assert.equal(parseTimeInput("24:00"), null);
+    assert.equal(parseTimeInput("12:60"), null);
+    assert.equal(parseTimeInput("nope"), null);
+    assert.equal(formatTimeHHMM(9, 5), "09:05");
+
+    assert.deepEqual(stepReminderTime(14, 7, 1), { hour: 14, minute: 15 });
+    assert.deepEqual(stepReminderTime(14, 15, 1), { hour: 14, minute: 30 });
+    assert.deepEqual(stepReminderTime(14, 7, -1), { hour: 14, minute: 0 });
+    assert.deepEqual(stepReminderTime(0, 0, -1), { hour: 23, minute: 45 });
+    assert.deepEqual(stepReminderTime(23, 45, 1), { hour: 0, minute: 0 });
+  });
+
+  test("defaultReminderTimeForDate avoids past times on today and resets to 09:00 for other dates", () => {
+    const afternoon = localDueAt(2026, 12, 1, 14, 20);
+    // Today after 09:00 bumps to next whole hour (15:00).
+    assert.deepEqual(defaultReminderTimeForDate(2026, 12, 1, afternoon), { hour: 15, minute: 0 });
+    // Today before 09:00 keeps 09:00.
+    assert.deepEqual(defaultReminderTimeForDate(2026, 12, 1, localDueAt(2026, 12, 1, 8, 15)), {
+      hour: 9,
+      minute: 0,
+    });
+    // Late night caps at 23:59 on today, and still resets to 09:00 on future dates.
+    const lateNight = localDueAt(2026, 12, 1, 23, 50);
+    assert.deepEqual(defaultReminderTimeForDate(2026, 12, 1, lateNight), { hour: 23, minute: 59 });
+    assert.deepEqual(defaultReminderTimeForDate(2026, 12, 2, lateNight), { hour: 9, minute: 0 });
+  });
+
+  test("reminderQuickPresets returns smart Things/Todoist shortcuts for time of day", () => {
+    // Tuesday Dec 1, 2026 at 14:20:30 -> includes This evening (18:00), Tomorrow (Wed), Next week (Mon Dec 7).
+    const afternoon = localDueAt(2026, 12, 1, 14, 20) + 30_000;
+    const afternoonPresets = reminderQuickPresets(afternoon);
+    assert.deepEqual(
+      afternoonPresets.map((p) => p.id),
+      ["in-1h", "tonight", "tomorrow", "next-week"],
+    );
+    assert.equal(afternoonPresets[0].dueAt, localDueAt(2026, 12, 1, 15, 21));
+    assert.equal(afternoonPresets[1].dueAt, localDueAt(2026, 12, 1, 18, 0));
+    assert.equal(afternoonPresets[2].dueAt, localDueAt(2026, 12, 2, 9, 0));
+    assert.equal(afternoonPresets[3].dueAt, localDueAt(2026, 12, 7, 9, 0));
+
+    // At 17:00..17:45 -> hides This evening because 18:00 would duplicate or precede In 1 hour.
+    for (const [h, m] of [
+      [17, 0],
+      [17, 15],
+      [17, 45],
+    ] as const) {
+      const presets = reminderQuickPresets(localDueAt(2026, 12, 1, h, m));
+      assert.deepEqual(
+        presets.map((p) => p.id),
+        ["in-1h", "tomorrow", "next-week"],
+      );
+    }
+
+    // Across every hour of the day, presets are strictly ascending with no duplicates.
+    for (let h = 0; h < 24; h++) {
+      const presets = reminderQuickPresets(localDueAt(2026, 12, 1, h, 0));
+      for (let i = 1; i < presets.length; i++) {
+        assert.ok(
+          presets[i - 1].dueAt < presets[i].dueAt,
+          `expected ascending presets at ${h}:00`,
+        );
+      }
+    }
+
+    // Sunday Dec 6, 2026 -> Tomorrow is Mon Dec 7; Next week jumps to Mon Dec 14 (no duplicate).
+    const sundayPresets = reminderQuickPresets(localDueAt(2026, 12, 6, 10, 0));
+    const sundayTomorrow = sundayPresets.find((p) => p.id === "tomorrow");
+    const sundayNextWeek = sundayPresets.find((p) => p.id === "next-week");
+    assert.equal(sundayTomorrow?.dueAt, localDueAt(2026, 12, 7, 9, 0));
+    assert.equal(sundayNextWeek?.dueAt, localDueAt(2026, 12, 14, 9, 0));
+
+    // Across every weekday, next-week always lands on a Monday 2..8 days ahead and after tomorrow.
+    for (let day = 1; day <= 7; day++) {
+      const now = localDueAt(2026, 12, day, 10, 0);
+      const presets = reminderQuickPresets(now);
+      const tomorrow = presets.find((p) => p.id === "tomorrow");
+      const nextWeek = presets.find((p) => p.id === "next-week");
+      assert.ok(tomorrow && nextWeek);
+      assert.equal(new Date(nextWeek.dueAt).getDay(), 1);
+      assert.ok(nextWeek.dueAt > tomorrow.dueAt);
+      const diff = calendarDayDiff(nextWeek.dueAt, now);
+      assert.ok(diff >= 2 && diff <= 8, `expected 2..8 days ahead, got ${diff}`);
+    }
+  });
+
+  test("scheduled todos sort open reminders into overdue, today, and upcoming and deduplicate paths", () => {
+    const now = localDueAt(2026, 12, 1, 14, 0);
+    const inbox: TodoFile = {
+      projectId: null,
+      workspaceId: null,
+      label: "Inbox",
+      path: join(HOME, "TODO.md"),
+      items: [
+        { index: 0, text: "late !2026-12-01 10:00", done: false, note: "", workspaceId: null, workspaceLabel: null },
+        { index: 1, text: "done late !2026-12-01 08:00", done: true, note: "", workspaceId: null, workspaceLabel: null },
+        { index: 2, text: "plain task", done: false, note: "", workspaceId: null, workspaceLabel: null },
+      ],
+    };
+    const project: TodoFile = {
+      projectId: P,
+      workspaceId: null,
+      label: "P1",
+      path: join(ROOT, "TODO.md"),
+      items: [
+        { index: 0, text: "later today !2026-12-01 18:00", done: false, note: "", workspaceId: null, workspaceLabel: null },
+        { index: 1, text: "next week !2026-12-07 09:00", done: false, note: "", workspaceId: null, workspaceLabel: null },
+        { index: 2, text: "tomorrow !2026-12-02 09:00", done: false, note: "", workspaceId: null, workspaceLabel: null },
+      ],
+    };
+    const grouped = bucketScheduledTodos(
+      collectScheduledTodos([inbox, project, { ...project, projectId: "dup" }]),
+      now,
+    );
+    assert.deepEqual(
+      grouped.overdue.map((e) => e.item.text),
+      ["late !2026-12-01 10:00"],
+    );
+    assert.deepEqual(
+      grouped.today.map((e) => e.item.text),
+      ["later today !2026-12-01 18:00"],
+    );
+    assert.deepEqual(
+      grouped.upcoming.map((e) => e.item.text),
+      ["tomorrow !2026-12-02 09:00", "next week !2026-12-07 09:00"],
+    );
+    assert.equal(calendarDayDiff(localDueAt(2026, 12, 2, 0, 5), localDueAt(2026, 12, 1, 23, 55)), 1);
   });
 });
 
@@ -1345,5 +1546,91 @@ describe("reminder scanning", () => {
     assert.ok(key.length <= 128);
     assert.equal(key, reminders.notificationKey(long));
     assert.notEqual(key, reminders.notificationKey(`${long}changed`));
+  });
+
+  test("collectTodoFiles deduplicates symlinked aliases and falls back to inbox on project listing failure", async () => {
+    const inboxFile = join(HOME, "TODO.md");
+    const alias = join(SANDBOX, "scan-alias");
+    try {
+      writeFileSync(inboxFile, "- [ ] inbox task !2026-12-05 08:00\n");
+      writeFileSync(FILE, "- [ ] proj task !2026-12-05 08:30\n");
+      rmSync(alias, { force: true });
+      symlinkSync(ROOT, alias);
+      projects = [
+        { projectId: P, projectRootPath: ROOT, projectDisplayName: "P1" },
+        { projectId: "p2", projectRootPath: alias, projectDisplayName: "P2" },
+      ];
+      const collected = await reminders.collectTodoFiles(ctx.paseo);
+      assert.equal(collected.length, 2);
+
+      const failingPaseo = {
+        projects: { list: async () => { throw new Error("daemon offline"); } },
+      } as unknown as Parameters<typeof reminders.collectTodoFiles>[0];
+      const fallback = await reminders.collectTodoFiles(failingPaseo);
+      assert.equal(fallback.length, 1);
+      assert.equal(fallback[0].label, "Inbox");
+      assert.equal(fallback[0].items.length, 1);
+    } finally {
+      rmSync(alias, { force: true });
+      rmSync(inboxFile, { force: true });
+    }
+  });
+
+  test("collectTodoFiles deduplicates a project TODO.md symlinked to the inbox file", async () => {
+    const inboxFile = join(HOME, "TODO.md");
+    const backup = join(SANDBOX, "project-backup.md");
+    try {
+      writeFileSync(inboxFile, "- [ ] inbox task !2026-12-05 08:00\n");
+      writeFileSync(FILE, "- [ ] proj task !2026-12-05 08:30\n");
+      // The project's TODO.md is a file-level symlink to the inbox file.
+      renameSync(FILE, backup);
+      symlinkSync(inboxFile, FILE);
+      const collected = await reminders.collectTodoFiles(ctx.paseo);
+      assert.equal(collected.length, 1);
+      assert.equal(collected[0].label, "Inbox");
+      assert.equal(collected[0].items.length, 1);
+      assert.equal(collected[0].items[0].text, "inbox task !2026-12-05 08:00");
+    } finally {
+      rmSync(FILE, { force: true });
+      renameSync(backup, FILE);
+      rmSync(inboxFile, { force: true });
+    }
+  });
+
+  test("collectTodoFiles isolates a per-file read failure instead of dropping every reminder", async () => {
+    const inboxFile = join(HOME, "TODO.md");
+    try {
+      writeFileSync(inboxFile, "- [ ] inbox task !2026-12-05 08:00\n");
+      // Replace the project TODO.md with a directory so readFile fails (EISDIR).
+      rmSync(FILE, { force: true });
+      mkdirSync(FILE);
+      const collected = await reminders.collectTodoFiles(ctx.paseo);
+      assert.equal(collected.length, 1);
+      assert.equal(collected[0].label, "Inbox");
+      assert.equal(collected[0].items.length, 1);
+    } finally {
+      rmSync(FILE, { recursive: true, force: true });
+      rmSync(inboxFile, { force: true });
+    }
+  });
+
+  test("reminderBody pairs the project label with the relative label and overdue suffix", () => {
+    const dueAt = Date.parse("2026-12-05T08:00:00");
+    const candidate = {
+      key: "k",
+      title: "task",
+      rawText: "task !2026-12-05 08:00",
+      dueAt,
+      path: "/a/TODO.md",
+      projectLabel: "Inbox",
+    };
+    // Overdue by 1 hour at NOW (09:00): suffix present.
+    assert.match(reminders.reminderBody(candidate, NOW), /^Inbox · /);
+    assert.match(reminders.reminderBody(candidate, NOW), /1h overdue$/);
+    // Under one minute of lateness: no overdue suffix.
+    assert.equal(
+      reminders.reminderBody(candidate, dueAt + 30_000).includes("overdue"),
+      false,
+    );
   });
 });

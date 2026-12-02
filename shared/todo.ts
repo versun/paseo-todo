@@ -146,12 +146,13 @@ export function moveInData(
  * A due reminder is a `!YYYY-MM-DD[ HH:mm]` token inside the task text.
  * Everything in the task line after the token is part of it only when it is
  * whitespace, so `!2026-12-05 09:00` parses but `write !2026-12-05!` does not
- * swallow the trailing exclamation mark. Date-only reminders fire at 09:00.
+ * swallow the trailing exclamation mark, and `!2026-12-05 9:x` is rejected
+ * rather than silently falling back to 09:00. Date-only reminders fire at 09:00.
  * All times are local wall time of whoever parses (daemon for notifications,
  * client for display).
  */
 const REMINDER_TOKEN =
-  /(^|\s)!(\d{4})-(\d{2})-(\d{2})(?:(\s|T)(\d{1,2}):(\d{2}))?(?=\s|$)/;
+  /(^|\s)!(\d{4})-(\d{2})-(\d{2})(?:(\s|T)(\d{1,2}):(\d{2})|(?!\s+\d+:))(?=\s|$)/g;
 
 /** The hour a date-only reminder fires at. */
 export const REMINDER_DATE_ONLY_HOUR = 9;
@@ -159,16 +160,11 @@ export const REMINDER_DATE_ONLY_HOUR = 9;
 export type TaskReminder = {
   /** Epoch milliseconds of the due moment in local time. */
   dueAt: number;
-  /** True when the task only carried a date; the time defaults to 09:00. */
-  dateOnly: boolean;
   /** The matched token as written, e.g. `!2026-12-05 09:00`. */
   token: string;
 };
 
-/** Parse the first reminder token in a task text, or `null`. Strictly validates the calendar date. */
-export function parseReminder(text: string): TaskReminder | null {
-  const match = REMINDER_TOKEN.exec(text);
-  if (!match) return null;
+function validReminderMatch(match: RegExpExecArray): TaskReminder | null {
   const [, , year, month, day, , hour, minute] = match;
   const y = Number(year);
   const mo = Number(month);
@@ -176,13 +172,6 @@ export function parseReminder(text: string): TaskReminder | null {
   const h = hour === undefined ? REMINDER_DATE_ONLY_HOUR : Number(hour);
   const mi = minute === undefined ? 0 : Number(minute);
   if (h > 23 || mi > 59) return null;
-  if (hour === undefined) {
-    // `!2026-12-05 9:x` and friends: the regex falls back to a date-only match
-    // when the time is malformed, which would silently fire at 09:00. Treat a
-    // time-shaped remainder as a broken token instead.
-    const rest = text.slice(match.index + match[0].length);
-    if (/^\s+\d{1,2}:/.test(rest)) return null;
-  }
   const due = new Date(y, mo - 1, d, h, mi, 0, 0);
   // Reject impossible dates (Feb 30) that Date would silently roll over.
   if (
@@ -194,18 +183,46 @@ export function parseReminder(text: string): TaskReminder | null {
   ) {
     return null;
   }
-  return { dueAt: due.getTime(), dateOnly: hour === undefined, token: match[0].trim() };
+  return { dueAt: due.getTime(), token: match[0].trim() };
 }
 
-/** The task text with every reminder token removed and whitespace re-collapsed. */
+/** Parse the first valid reminder token in a task text, or `null`. Strictly validates the calendar date. */
+export function parseReminder(text: string): TaskReminder | null {
+  for (const match of text.matchAll(REMINDER_TOKEN)) {
+    const reminder = validReminderMatch(match);
+    if (reminder) return reminder;
+  }
+  return null;
+}
+
+/**
+ * The task text with every valid reminder token removed. Only whitespace
+ * adjacent to removed tokens is collapsed; unrelated spacing and malformed
+ * token-shaped text stay untouched.
+ */
 export function stripReminder(text: string): string {
-  return text
-    .replace(
-      new RegExp(REMINDER_TOKEN.source, "g"),
-      (match, leading: string) => (leading ? " " : ""),
-    )
-    .replace(/\s{2,}/g, " ")
-    .trim();
+  const kept: string[] = [];
+  let cursor = 0;
+  for (const match of text.matchAll(REMINDER_TOKEN)) {
+    if (!validReminderMatch(match)) continue;
+    kept.push(text.slice(cursor, match.index));
+    cursor = match.index + match[0].length;
+  }
+  if (cursor === 0) return text;
+  kept.push(text.slice(cursor));
+  // Trim only the edges that touched a removed token, then rejoin what is left.
+  return kept
+    .map((piece, i) => {
+      const head = i > 0 ? piece.trimStart() : piece;
+      return i < kept.length - 1 ? head.trimEnd() : head;
+    })
+    .filter(Boolean)
+    .join(" ");
+}
+
+/** The task text as shown to people: without reminder tokens, unless the task is nothing but a token. */
+export function taskDisplayTitle(text: string): string {
+  return stripReminder(text) || text;
 }
 
 function pad2(value: number): string {
@@ -215,7 +232,12 @@ function pad2(value: number): string {
 /** The canonical `!YYYY-MM-DD HH:mm` token for a due moment. */
 export function formatReminderToken(dueAt: number): string {
   const due = new Date(dueAt);
-  return `!${due.getFullYear()}-${pad2(due.getMonth() + 1)}-${pad2(due.getDate())} ${pad2(due.getHours())}:${pad2(due.getMinutes())}`;
+  return `!${due.getFullYear()}-${pad2(due.getMonth() + 1)}-${pad2(due.getDate())} ${formatTimeHHMM(due.getHours(), due.getMinutes())}`;
+}
+
+/** Reminder tokens are minute-granular; round up so they never fire before the requested moment. */
+export function normalizeReminderDueAt(dueAt: number): number {
+  return Math.ceil(dueAt / 60_000) * 60_000;
 }
 
 /**
@@ -225,13 +247,25 @@ export function formatReminderToken(dueAt: number): string {
 export function setTaskReminder(text: string, dueAt: number | null): string {
   const bare = stripReminder(text);
   if (dueAt === null) return bare;
-  return bare ? `${bare} ${formatReminderToken(dueAt)}` : formatReminderToken(dueAt);
+  const token = formatReminderToken(normalizeReminderDueAt(dueAt));
+  return bare ? `${bare} ${token}` : token;
 }
 
-/** `YYYY-MM-DD HH:mm` in local time, e.g. for custom reminder input hints. */
-export function formatReminderInput(dueAt: number): string {
-  const due = new Date(dueAt);
-  return `${due.getFullYear()}-${pad2(due.getMonth() + 1)}-${pad2(due.getDate())} ${pad2(due.getHours())}:${pad2(due.getMinutes())}`;
+/**
+ * Update a task's visible title while preserving its existing reminder token
+ * unless `nextTitle` itself introduces a new valid token. Returns `prev`
+ * unchanged on empty input or when the bare title did not change (so date-only
+ * or leading tokens are never rewritten or re-armed on a no-op edit).
+ */
+export function replaceTaskTitle(prev: string, nextTitle: string): string {
+  const raw = normalizeTaskText(nextTitle);
+  if (!raw) return prev;
+  const existing = parseReminder(prev);
+  if (!existing) return raw;
+  const bare = stripReminder(prev);
+  if (!bare) return raw;
+  if (raw === bare) return prev;
+  return parseReminder(raw) === null ? `${raw} ${existing.token}` : raw;
 }
 
 /** A moment on the local calendar. `hour`/`minute` default to the date-only reminder time. */
@@ -245,45 +279,224 @@ export function localDueAt(
   return new Date(year, month - 1, day, hour, minute, 0, 0).getTime();
 }
 
-/** Parse custom user input (`YYYY-MM-DD[ HH:mm]`, `T` allowed). Returns the due moment or `null`. */
-export function parseReminderInput(input: string): number | null {
-  const match = /^(\d{4})-(\d{2})-(\d{2})(?:(\s|T)(\d{1,2}):(\d{2}))?$/.exec(input.trim());
-  if (!match) return null;
-  const [, year, month, day, , hour, minute] = match;
-  const h = hour === undefined ? REMINDER_DATE_ONLY_HOUR : Number(hour);
-  const mi = minute === undefined ? 0 : Number(minute);
-  if (h > 23 || mi > 59) return null;
-  const due = localDueAt(Number(year), Number(month), Number(day), h, mi);
-  const check = new Date(due);
-  if (
-    check.getFullYear() !== Number(year) ||
-    check.getMonth() !== Number(month) - 1 ||
-    check.getDate() !== Number(day)
-  ) {
-    return null;
-  }
-  return due;
+const WEEKDAYS_SHORT = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
+const MONTHS = [
+  "January",
+  "February",
+  "March",
+  "April",
+  "May",
+  "June",
+  "July",
+  "August",
+  "September",
+  "October",
+  "November",
+  "December",
+] as const;
+
+/** Whole local-calendar day difference (`a - b`), immune to DST transitions. */
+export function calendarDayDiff(aMs: number, bMs: number): number {
+  const a = new Date(aMs);
+  const b = new Date(bMs);
+  const aUtc = Date.UTC(a.getFullYear(), a.getMonth(), a.getDate());
+  const bUtc = Date.UTC(b.getFullYear(), b.getMonth(), b.getDate());
+  return Math.round((aUtc - bUtc) / 86_400_000);
+}
+
+/** Format an hour/minute pair as `HH:mm`. */
+export function formatTimeHHMM(hour: number, minute: number): string {
+  return `${pad2(hour)}:${pad2(minute)}`;
 }
 
 /**
- * Compact label for a reminder chip: `HH:mm` when due today, otherwise
- * `M-D HH:mm` (plus the year when it differs). Callers color urgency; this
- * only shapes the text.
+ * Parse flexible time input (`14:30`, `9:05`, `1430`, `930`, `9`).
+ * Returns `{ hour, minute }` or `null` for invalid values.
+ */
+export function parseTimeInput(input: string): { hour: number; minute: number } | null {
+  const match = /^(?:(\d{1,2}):(\d{2})|(\d{1,2})|(\d{1,2})(\d{2}))$/.exec(input.trim());
+  if (!match) return null;
+  const hour = Number(match[1] ?? match[3] ?? match[4]);
+  const minute = Number(match[2] ?? match[5] ?? 0);
+  return hour <= 23 && minute <= 59 ? { hour, minute } : null;
+}
+
+/**
+ * Step a reminder time forward or backward onto a clean `stepMinutes` grid
+ * (default 15 min), wrapping cleanly within 00:00–23:59.
+ */
+export function stepReminderTime(
+  hour: number,
+  minute: number,
+  direction: -1 | 1,
+  stepMinutes = 15,
+): { hour: number; minute: number } {
+  const total = hour * 60 + minute;
+  const day = 24 * 60;
+  const next =
+    direction > 0
+      ? (Math.floor(total / stepMinutes) + 1) * stepMinutes
+      : (Math.ceil(total / stepMinutes) - 1) * stepMinutes;
+  const wrapped = ((next % day) + day) % day;
+  return { hour: Math.floor(wrapped / 60), minute: wrapped % 60 };
+}
+
+/**
+ * Smart default time for an uncustomized date pick: `09:00` for other days (or
+ * today before 09:00), else the next whole hour (or +15m capped at 23:59 near
+ * midnight) so picking today is never already due.
+ */
+export function defaultReminderTimeForDate(
+  year: number,
+  month: number,
+  day: number,
+  now: number,
+): { hour: number; minute: number } {
+  const candidate = localDueAt(year, month, day, REMINDER_DATE_ONLY_HOUR, 0);
+  if (calendarDayDiff(candidate, now) === 0 && candidate <= now) {
+    const nowDate = new Date(now);
+    const nextHour = nowDate.getHours() + 1;
+    if (nextHour <= 23) return { hour: nextHour, minute: 0 };
+    return { hour: 23, minute: Math.min(59, nowDate.getMinutes() + 15) };
+  }
+  return { hour: REMINDER_DATE_ONLY_HOUR, minute: 0 };
+}
+
+export type CalendarCell = {
+  year: number;
+  month: number;
+  day: number;
+  inMonth: boolean;
+};
+
+/** Shift a 1-based `{ year, month }` by `delta` months. */
+export function shiftCalendarMonth(
+  year: number,
+  month: number,
+  delta: number,
+): { year: number; month: number } {
+  const date = new Date(year, month - 1 + delta, 1);
+  return { year: date.getFullYear(), month: date.getMonth() + 1 };
+}
+
+/** e.g. `December 2026`. */
+export function formatCalendarMonthTitle(year: number, month: number): string {
+  return `${MONTHS[month - 1]} ${year}`;
+}
+
+/**
+ * Build a Monday-first calendar grid (4 to 6 full 7-day rows) for a 1-based month.
+ * Leading and trailing days from adjacent months are marked `inMonth: false`.
+ */
+export function buildCalendarMonth(year: number, month: number): CalendarCell[] {
+  // Convert JS Sunday=0..Saturday=6 into Monday=0..Sunday=6.
+  const leading = (new Date(year, month - 1, 1).getDay() + 6) % 7;
+  const totalDays = new Date(year, month, 0).getDate();
+  const totalCells = Math.ceil((leading + totalDays) / 7) * 7;
+
+  const cells: CalendarCell[] = [];
+  for (let i = 0; i < totalCells; i++) {
+    const date = new Date(year, month - 1, 1 - leading + i);
+    cells.push({
+      year: date.getFullYear(),
+      month: date.getMonth() + 1,
+      day: date.getDate(),
+      inMonth: i >= leading && i < leading + totalDays,
+    });
+  }
+  return cells;
+}
+
+function shortMonthDay(date: Date): string {
+  return `${MONTHS[date.getMonth()].slice(0, 3)} ${date.getDate()}`;
+}
+
+export type ReminderQuickPreset = {
+  id: "in-1h" | "tonight" | "tomorrow" | "next-week";
+  label: string;
+  hint: string;
+  icon: "Clock" | "Moon" | "Sun" | "CalendarDays";
+  tone: "accent" | "warning" | "muted";
+  dueAt: number;
+};
+
+/**
+ * Things 3 + Todoist inspired 1-tap scheduling shortcuts, using local calendar
+ * arithmetic (DST-safe) and minute-rounded timestamps.
+ */
+export function reminderQuickPresets(now: number): ReminderQuickPreset[] {
+  const base = new Date(now);
+  const calendarDayAt = (daysAhead: number, hour: number) =>
+    localDueAt(base.getFullYear(), base.getMonth() + 1, base.getDate() + daysAhead, hour, 0);
+
+  const inOneHour = normalizeReminderDueAt(now + 60 * 60 * 1000);
+  const inOneHourDate = new Date(inOneHour);
+  const presets: ReminderQuickPreset[] = [
+    {
+      id: "in-1h",
+      label: "In 1 hour",
+      hint: formatTimeHHMM(inOneHourDate.getHours(), inOneHourDate.getMinutes()),
+      icon: "Clock",
+      tone: "accent",
+      dueAt: inOneHour,
+    },
+  ];
+
+  const evening = calendarDayAt(0, 18);
+  if (evening - inOneHour >= 30 * 60 * 1000) {
+    presets.push({
+      id: "tonight",
+      label: "This evening",
+      hint: "18:00",
+      icon: "Moon",
+      tone: "warning",
+      dueAt: evening,
+    });
+  }
+
+  const tomorrow = calendarDayAt(1, REMINDER_DATE_ONLY_HOUR);
+  const tomorrowDate = new Date(tomorrow);
+  presets.push({
+    id: "tomorrow",
+    label: "Tomorrow",
+    hint: `${WEEKDAYS_SHORT[tomorrowDate.getDay()]} ${formatTimeHHMM(REMINDER_DATE_ONLY_HOUR, 0)}`,
+    icon: "Sun",
+    tone: "warning",
+    dueAt: tomorrow,
+  });
+
+  // Next Monday — on Sunday (0), +8 skips Monday because it is already "Tomorrow".
+  const nextWeek = calendarDayAt(8 - base.getDay(), REMINDER_DATE_ONLY_HOUR);
+  const nextWeekDate = new Date(nextWeek);
+  presets.push({
+    id: "next-week",
+    label: "Next week",
+    hint: `${WEEKDAYS_SHORT[nextWeekDate.getDay()]} ${shortMonthDay(nextWeekDate)}`,
+    icon: "CalendarDays",
+    tone: "muted",
+    dueAt: nextWeek,
+  });
+
+  return presets;
+}
+
+/**
+ * Human-readable reminder label inspired by Things & Todoist:
+ * `Today 14:30`, `Tomorrow 09:00`, `Yesterday 18:00`, `Fri 15:00`,
+ * `Dec 15 09:00`, or `Jan 5, 2027 09:00`.
  */
 export function formatReminderLabel(dueAt: number, now: number): string {
   const due = new Date(dueAt);
   const today = new Date(now);
-  const sameDay =
-    due.getFullYear() === today.getFullYear() &&
-    due.getMonth() === today.getMonth() &&
-    due.getDate() === today.getDate();
-  const time = `${pad2(due.getHours())}:${pad2(due.getMinutes())}`;
-  if (sameDay) return time;
-  const date =
-    due.getFullYear() === today.getFullYear()
-      ? `${due.getMonth() + 1}-${due.getDate()}`
-      : `${due.getFullYear()}-${due.getMonth() + 1}-${due.getDate()}`;
-  return `${date} ${time}`;
+  const diff = calendarDayDiff(dueAt, now);
+  const time = formatTimeHHMM(due.getHours(), due.getMinutes());
+  if (diff === 0) return `Today ${time}`;
+  if (diff === 1) return `Tomorrow ${time}`;
+  if (diff === -1) return `Yesterday ${time}`;
+  if (diff >= 2 && diff <= 6) return `${WEEKDAYS_SHORT[due.getDay()]} ${time}`;
+  const monthDay = shortMonthDay(due);
+  if (due.getFullYear() === today.getFullYear()) return `${monthDay} ${time}`;
+  return `${monthDay}, ${due.getFullYear()} ${time}`;
 }
 
 export type ReminderUrgency = "overdue" | "soon" | "future";
@@ -292,6 +505,59 @@ export type ReminderUrgency = "overdue" | "soon" | "future";
 export function reminderUrgency(dueAt: number, now: number, soonMs = 24 * 60 * 60 * 1000): ReminderUrgency {
   if (dueAt <= now) return "overdue";
   return dueAt - now <= soonMs ? "soon" : "future";
+}
+
+export type ScheduledTodoEntry = {
+  file: TodoFile;
+  item: TodoItem;
+  dueAt: number;
+};
+
+export type ScheduledTodoGroups = {
+  overdue: ScheduledTodoEntry[];
+  today: ScheduledTodoEntry[];
+  upcoming: ScheduledTodoEntry[];
+};
+
+/**
+ * Collect all open tasks with valid reminders across `files`, deduplicated by
+ * file path and sorted chronologically. Pure and `now`-free, so callers can
+ * memoize it on `files` alone and re-bucket cheaply as the clock ticks.
+ */
+export function collectScheduledTodos(files: readonly TodoFile[]): ScheduledTodoEntry[] {
+  const seenPaths = new Set<string>();
+  const entries: ScheduledTodoEntry[] = [];
+  for (const file of files) {
+    if (seenPaths.has(file.path)) continue;
+    seenPaths.add(file.path);
+    for (const item of file.items) {
+      if (item.done) continue;
+      const reminder = parseReminder(item.text);
+      if (!reminder) continue;
+      entries.push({ file, item, dueAt: reminder.dueAt });
+    }
+  }
+  entries.sort(
+    (a, b) =>
+      a.dueAt - b.dueAt || a.file.label.localeCompare(b.file.label) || a.item.index - b.item.index,
+  );
+  return entries;
+}
+
+/** Split chronologically sorted entries into Overdue / Today / Upcoming for `now`. */
+export function bucketScheduledTodos(
+  entries: readonly ScheduledTodoEntry[],
+  now: number,
+): ScheduledTodoGroups {
+  const overdue: ScheduledTodoEntry[] = [];
+  const today: ScheduledTodoEntry[] = [];
+  const upcoming: ScheduledTodoEntry[] = [];
+  for (const entry of entries) {
+    if (entry.dueAt <= now) overdue.push(entry);
+    else if (calendarDayDiff(entry.dueAt, now) === 0) today.push(entry);
+    else upcoming.push(entry);
+  }
+  return { overdue, today, upcoming };
 }
 
 export const DRAG_HOLD_MS = 250;

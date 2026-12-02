@@ -23,11 +23,11 @@ paseo plugin add versun/todo
 
 ## Highlights
 
-- **Unified TODO screen** — View all lists in one place with `All / Inbox / Projects` filters, progress tracking, and quick-add target chips.
+- **Unified TODO screen** — View all lists in one place with `All / Inbox / Projects / Reminders` filters, progress tracking, and quick-add target chips.
 - **Always in flow** — Access the current project's tasks from the **Explorer TODO tab**, the **`TODO · N` composer pill**, `/todo [task]`, or Command Center.
 - **Workspace linking** — Bind any task to a Paseo workspace and jump straight back into that session with one click.
 - **Effortless editing** — Check off, inline-edit, attach notes, and long-press drag to reorder or move tasks across lists.
-- **Reminders that reach you** — Add `!YYYY-MM-DD HH:mm` to any task and get a desktop or mobile push notification when it's due; tasks show clock chips colored by urgency.
+- **Reminders that reach you** — Schedule reminders from the composer or any task with one-tap shortcuts, a month calendar, and time picker (stored as plain `!YYYY-MM-DD HH:mm` tokens), with desktop and mobile push notifications when due.
 - **Zero lock-in** — Reads and writes standard `- [ ]` Markdown checklists while preserving your formatting and guarding against concurrent edits.
 
 See [OVERVIEW.md](OVERVIEW.md) for the complete reference.
