@@ -957,7 +957,7 @@ function NoteActionButton({
 }: {
   theme: TodoTheme;
   icon: string;
-  label: string;
+  label?: string;
   color: string;
   accessibilityLabel: string;
   onPress: () => void;
@@ -974,7 +974,7 @@ function NoteActionButton({
       ]}
     >
       <Icon name={icon} size={12} color={color} />
-      <Text style={[styles.rowActionText, { color }]}>{label}</Text>
+      {label ? <Text style={[styles.rowActionText, { color }]}>{label}</Text> : null}
     </Pressable>
   );
 }
@@ -1716,7 +1716,6 @@ function TodoRow({
             <NoteActionButton
               theme={theme}
               icon="Trash2"
-              label="Delete"
               color={theme.colors.statusDanger}
               accessibilityLabel={`Delete ${item.text}`}
               onPress={() => {
