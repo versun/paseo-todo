@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { chmod, lstat, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, lstat, readFile, readlink, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import type { RpcInput } from "@getpaseo/plugin";
@@ -76,17 +76,13 @@ export async function readText(path: string): Promise<string> {
  * old file or the new one, never a partial one. Symlinks are resolved first so
  * the link's target is rewritten instead of the link. Keeps the permission
  * bits, and falls back to an in-place write when the temp file cannot be
- * created (read-only directory) or the path is a dangling symlink.
+ * created (read-only directory).
  */
 export async function writeText(path: string, content: string): Promise<void> {
-  let target = path;
-  try {
-    target = await realpath(path);
-  } catch (error) {
-    if (errorCode(error) !== "ENOENT") throw error;
-    const link = await lstat(path).catch(() => null);
-    if (link?.isSymbolicLink()) return writeFile(path, content, "utf8");
-  }
+  // Canonicalizing first also resolves a dangling symlink to its missing
+  // target, so even that first write is an atomic temp-file rename instead of
+  // a truncating write through the link.
+  const target = await canonicalTodoPath(path);
   const mode = await stat(target).then(
     (info) => info.mode & 0o7777,
     () => undefined,
@@ -260,9 +256,44 @@ export type TodoTarget = {
   canonicalPath: string;
 };
 
-/** Resolve symlinks on the file itself when it exists, else on its parent directory. */
+/**
+ * Canonicalize a possibly missing path, resolving symlinks even when their
+ * final target does not exist yet. `realpath` alone cannot do that dangling
+ * case; treating the symlink as the identity would make the link and its
+ * target look like two different TODO.md files until the target first exists.
+ */
+async function canonicalPossiblyMissingPath(path: string, seen = new Set<string>()): Promise<string> {
+  const absolute = resolve(path);
+  if (seen.has(absolute)) {
+    const error = new Error(`Symlink cycle while resolving ${absolute}`) as Error & { code?: string };
+    error.code = "ELOOP";
+    throw error;
+  }
+  seen.add(absolute);
+  try {
+    return await realpath(absolute);
+  } catch {
+    const link = await lstat(absolute).catch(() => null);
+    if (link?.isSymbolicLink()) {
+      try {
+        const target = resolve(dirname(absolute), await readlink(absolute));
+        return await canonicalPossiblyMissingPath(target, seen);
+      } catch (error) {
+        // A genuine symlink cycle is unsafe to canonicalize; never fall back
+        // to the link path itself, where an atomic rename would replace the
+        // link. Only a racy unreadable link uses parent normalization below.
+        if ((error as { code?: string }).code === "ELOOP") throw error;
+      }
+    }
+    const parent = dirname(absolute);
+    if (parent === absolute) return absolute;
+    return join(await canonicalPossiblyMissingPath(parent, seen), basename(absolute));
+  }
+}
+
+/** Resolve symlinks on the file itself when it exists, and across any missing suffix when it does not. */
 export async function canonicalTodoPath(path: string): Promise<string> {
-  return realpath(path).catch(async () => join(await canonicalDir(dirname(path)), basename(path)));
+  return canonicalPossiblyMissingPath(path);
 }
 
 /**
@@ -306,8 +337,9 @@ export async function resolveTodoTargets(paseo: PaseoApi): Promise<{
           projectId: project.projectId,
           label: projectLabel(project),
           path,
-          // Same rule as `canonicalTodoPath`, reusing the directory resolved above.
-          canonicalPath: await realpath(path).catch(() => join(root.canonical, "TODO.md")),
+          // A malformed cyclic link must not take down every other list; it
+          // surfaces as this file's read error instead.
+          canonicalPath: await canonicalTodoPath(path).catch(() => join(root.canonical, "TODO.md")),
         };
         return { project, kind: root.kind, target };
       }),
@@ -322,14 +354,21 @@ export async function resolveTodoTargets(paseo: PaseoApi): Promise<{
   };
 }
 
-async function resolvePath(paseo: PaseoApi, projectId: string | null): Promise<string> {
-  if (!projectId) return INBOX_FILE;
+async function resolvePath(
+  paseo: PaseoApi,
+  projectId: string | null,
+  projectList?: Project[],
+): Promise<string> {
+  if (projectId === null) return INBOX_FILE;
+  if (projectId === "") throw new Error("Project not found");
   // Bounded so a hung daemon call cannot stall the mutation queue forever.
-  const { projects } = await withTimeout(
-    paseo.projects.list(),
-    PROJECTS_TIMEOUT_MS,
-    "Timed out looking up the project",
-  );
+  const projects =
+    projectList ??
+    (await withTimeout(
+      paseo.projects.list(),
+      PROJECTS_TIMEOUT_MS,
+      "Timed out looking up the project",
+    )).projects;
   const project = projects.find((item) => item.projectId === projectId);
   const root = await classifyRoot(project?.projectRootPath);
   // A workspace rooted at `~` (or a symlink to it) uses the inbox list.
@@ -629,9 +668,19 @@ export async function moveTodoHandler(
   { paseo }: PluginHandlerContext,
 ) {
   return queueMutation(async () => {
+    // Resolve both endpoints from one daemon snapshot instead of issuing two
+    // independent projects.list calls for every cross-list move.
+    const projects =
+      projectId !== null || toProjectId !== null
+        ? (await withTimeout(
+            paseo.projects.list(),
+            PROJECTS_TIMEOUT_MS,
+            "Timed out looking up the project",
+          )).projects
+        : undefined;
     const [fromPath, toPath] = await Promise.all([
-      resolvePath(paseo, projectId),
-      resolvePath(paseo, toProjectId),
+      resolvePath(paseo, projectId, projects),
+      resolvePath(paseo, toProjectId, projects),
     ]);
     const [fromCanonical, toCanonical] = await Promise.all([
       canonicalTodoPath(fromPath),

@@ -6,14 +6,14 @@ Requires Paseo 0.18.0 or later (reminders use the plugin notification API introd
 
 - **TODO screen**: Aggregates Inbox and project lists with All, Inbox, Projects, and Reminders filters, open counts, a progress bar, and target chips for adding tasks. The sidebar item displays the total open count.
 - **Explorer TODO tab**: Displays the current workspace's project list with an add field, even before `TODO.md` exists. Workspaces rooted at `~` use the Inbox list; workspaces rooted at `~/.paseo` have no list.
-- **Composer pill**: Shows `TODO · N` above the chat input whenever the project has open tasks, opening a popover to work through tasks or jump to the Explorer tab.
+- **Composer pill**: Shows `TODO · N` above the chat input whenever the project has open tasks, opening a compact popover for checking tasks off. Double-click a task there to jump to the Explorer tab for editing.
 - **`/todo [task]`**: Adds a task to the workspace's project list and opens the Explorer tab (run without an argument to open the tab).
 - **Command Center**: Provides "Open TODO" and "Open workspace TODO" actions.
 
 ## Working with tasks
 
-- Click the circle to check a task off, or click the text to edit it inline (Enter saves, Esc cancels).
-- Click the pencil icon to edit indented notes, bind the current workspace with **Link workspace**, or **Delete** the task.
+- Click the circle to check a task off. In the TODO screen or Explorer tab, click the task text — or double-click the row — to open it as a paper card and edit the title and note in place; changes save automatically.
+- The card's left toolbar opens small floating dropdowns at the click position: the bell sets a reminder, the link toggles the workspace binding, and the menu deletes the task. Clicking blank space outside the card closes it (saving your edits); Esc cancels the field you are editing.
 - Linked tasks display a workspace chip for one-click navigation and are marked archived once the workspace is removed.
 - Long-press and drag any row to reorder it within a list or move it to another project while preserving its completion state and note.
 - Completed tasks collapse under each list, and views refresh automatically every few seconds.
@@ -23,7 +23,7 @@ Requires Paseo 0.18.0 or later (reminders use the plugin notification API introd
 - Add `!YYYY-MM-DD HH:mm` (time optional, defaults to 09:00) anywhere in a task, in the daemon's local time: `- [ ] Submit the report !2026-12-05 09:00`.
 - When a reminder comes due, the plugin sends a notification to your active desktop or web client, and as a mobile push when you are away. Tapping it opens the TODO screen.
 - Tasks with a reminder show a clickable bell chip under the title with relative dates (`Today 18:00`, `Tomorrow 09:00`, `Fri 15:00`), colored red once overdue, amber within 24 hours, and muted otherwise.
-- Tap the bell in the composer while adding a task, tap an existing reminder chip, or use **Remind** in the expanded details to open the reminder modal — with one-tap shortcuts (In 1 hour, This evening, Tomorrow, Next week), a month calendar, and quick/custom time controls.
+- Tap the bell in the composer while adding a task, or tap the bell in an open card's toolbar (or its reminder chip) to open the reminder picker — with one-tap shortcuts (In 1 hour, This evening, Tomorrow, Next week), a month calendar, and quick/custom time controls.
 - Use the **Reminders** filter on the TODO screen to review all scheduled tasks grouped into Overdue, Today, and Upcoming.
 - Completed tasks never notify. Reminders fire once per task text; editing the text re-arms them. A daemon restart re-fires missed reminders within a 24-hour grace window, and the scanner starts once any client uses the plugin.
 

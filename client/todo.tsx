@@ -8,6 +8,7 @@ import type {
 } from "@getpaseo/plugin/client";
 import { usePaseo, useRpc, useWorkspace } from "@getpaseo/plugin/client";
 import { Icon, Modal, ScrollView, SidebarRow, TextInput } from "@getpaseo/plugin/client/ui";
+import { useHorizontalMouseScroll } from "./web";
 import {
   useIsMutating,
   useMutation,
@@ -29,8 +30,9 @@ import {
 } from "react";
 import {
   Animated,
-  Easing,
+  Keyboard,
   KeyboardAvoidingView,
+  Platform,
   Pressable,
   StyleSheet,
   Text,
@@ -45,12 +47,15 @@ import {
   bucketScheduledTodos,
   buildCalendarMonth,
   collectScheduledTodos,
+  composerPillPresentation,
   computeDropTarget,
-  createHorizontalDragScroll,
   createLongPressDrag,
+  clearOwnedPopover,
   defaultReminderTimeForDate,
+  DRAG_SLOP_PX,
   editTodo,
   eventPoint,
+  floatingPopoverPosition,
   formatCalendarMonthTitle,
   formatReminderLabel,
   formatTimeHHMM,
@@ -64,25 +69,30 @@ import {
   normalizeReminderDueAt,
   normalizeTaskText,
   noteTodo,
+  paperRowTapAction,
   parseReminder,
   parseTimeInput,
   reminderQuickPresets,
   reminderUrgency,
+  pointInsideRect,
   removeTodo,
   replaceTaskTitle,
+  scrollOffsetToReveal,
   setTaskReminder,
   shiftCalendarMonth,
   stepReminderTime,
   stripReminder,
   taskDisplayTitle,
   toggleTodo,
+  trackTap,
   updateFile,
   visibleTodoFiles,
-  wheelDeltaToHorizontalPx,
   type ActiveDrop,
   type DragPointEvent,
   type DragZoneRect,
+  type PaperRowEditingMode,
   type ScheduledTodoEntry,
+  type TapTracker,
   type TodoFile,
   type TodoItem,
   type TodoListData,
@@ -91,7 +101,6 @@ import {
 const LIST_KEY = ["todo", "list"];
 const MUTATION_KEY = ["todo", "mutation"];
 const POLL_MS = 2000;
-const COLLAPSE_DELAY_MS = 150;
 const INBOX_TARGET = { projectId: null, label: "Inbox" };
 const PANEL_GUTTER = 12;
 
@@ -132,121 +141,6 @@ export function refreshTodoPills() {
 }
 
 type PaseoApi = PluginClientContext["paseo"];
-
-/* Minimal DOM shapes (the tsconfig has no DOM lib): just what the web-only
- * mouse-scroll hook touches. */
-type DomEventListener = (event: unknown) => void;
-type DomEventTarget = {
-  addEventListener(
-    type: string,
-    listener: DomEventListener,
-    options?: boolean | { passive?: boolean },
-  ): void;
-  removeEventListener(
-    type: string,
-    listener: DomEventListener,
-    options?: boolean | { passive?: boolean },
-  ): void;
-};
-type DomMouseEvent = {
-  button: number;
-  buttons?: number;
-  clientX: number;
-  stopPropagation(): void;
-  preventDefault(): void;
-};
-type DomWheelEvent = {
-  deltaX: number;
-  deltaY: number;
-  deltaMode: number;
-  ctrlKey?: boolean;
-  preventDefault(): void;
-};
-type DomScroller = DomEventTarget & {
-  scrollLeft: number;
-  scrollWidth: number;
-  clientWidth: number;
-};
-
-/**
- * Desktop-web horizontal scrolling for a horizontal ScrollView. React Native
- * Web scrollers only scroll natively for touch drags, trackpad deltaX and
- * shift+wheel: a plain mouse has no way to scroll when the indicator is
- * hidden. Adds vertical-wheel translation and mouse drag-to-scroll (via
- * `createHorizontalDragScroll`), only while the scroller actually overflows.
- * No-op off the DOM web.
- */
-function useHorizontalMouseScroll(ref: { current: NativeScrollView | null }) {
-  useEffect(() => {
-    const host = globalThis as { document?: DomEventTarget; window?: DomEventTarget };
-    const doc = host.document;
-    if (!doc) return;
-    const node = ref.current as unknown as {
-      getScrollableNode?: () => unknown;
-    } | null;
-    const raw = typeof node?.getScrollableNode === "function" ? node.getScrollableNode() : node;
-    const element = raw as Partial<DomScroller> | null | undefined;
-    if (
-      !element ||
-      typeof element.addEventListener !== "function" ||
-      typeof element.removeEventListener !== "function" ||
-      typeof element.scrollLeft !== "number" ||
-      typeof element.scrollWidth !== "number" ||
-      typeof element.clientWidth !== "number"
-    ) {
-      return;
-    }
-    const scroller = element as DomScroller;
-    const canScroll = () => scroller.scrollWidth > scroller.clientWidth + 1;
-    const drag = createHorizontalDragScroll({
-      canScroll,
-      scrollBy: (deltaX) => {
-        scroller.scrollLeft += deltaX;
-      },
-    });
-
-    const onWheel: DomEventListener = (event) => {
-      if (!canScroll()) return;
-      const wheel = event as DomWheelEvent;
-      const delta = wheelDeltaToHorizontalPx(wheel, scroller.clientWidth);
-      if (delta === null) return;
-      wheel.preventDefault();
-      scroller.scrollLeft += delta;
-    };
-    const onMouseDown: DomEventListener = (event) => {
-      drag.down(event as DomMouseEvent);
-    };
-    const onMouseMove: DomEventListener = (event) => {
-      const mouse = event as DomMouseEvent;
-      if (drag.move(mouse)) mouse.preventDefault();
-    };
-    const onMouseUp: DomEventListener = () => {
-      drag.up();
-    };
-    const onClickCapture: DomEventListener = (event) => {
-      if (!drag.shouldSuppressClick()) return;
-      const mouse = event as DomMouseEvent;
-      mouse.stopPropagation();
-      mouse.preventDefault();
-    };
-
-    scroller.addEventListener("wheel", onWheel, { passive: false });
-    scroller.addEventListener("mousedown", onMouseDown);
-    doc.addEventListener("mousemove", onMouseMove);
-    doc.addEventListener("mouseup", onMouseUp);
-    host.window?.addEventListener("blur", onMouseUp);
-    scroller.addEventListener("click", onClickCapture, true);
-    return () => {
-      drag.dispose();
-      scroller.removeEventListener("wheel", onWheel);
-      scroller.removeEventListener("mousedown", onMouseDown);
-      doc.removeEventListener("mousemove", onMouseMove);
-      doc.removeEventListener("mouseup", onMouseUp);
-      host.window?.removeEventListener("blur", onMouseUp);
-      scroller.removeEventListener("click", onClickCapture, true);
-    };
-  }, [ref]);
-}
 
 type WorkspaceDirEntry = WorkspaceRef & { archivingAt: string | null };
 
@@ -506,6 +400,10 @@ function useTodoMutation<Input>(
   });
 }
 
+function taskMatchesStaleGuard(item: TodoItem, index: number, text: string): boolean {
+  return item.index === index && item.text === text;
+}
+
 function useTodos() {
   const query = useTodoList();
   const [actionError, setActionError] = useState<string | null>(null);
@@ -528,34 +426,40 @@ function useTodos() {
   );
   const toggle = useTodoMutation(
     toggleRpc,
-    (data, { projectId, index }) =>
+    (data, { projectId, index, text }) =>
       updateFile(data, projectId, (items) =>
-        items.map((item) => (item.index === index ? { ...item, done: !item.done } : item)),
+        items.map((item) =>
+          taskMatchesStaleGuard(item, index, text) ? { ...item, done: !item.done } : item,
+        ),
       ),
     setActionError,
   );
   const edit = useTodoMutation(
     editRpc,
-    (data, { projectId, index, newText }) =>
+    (data, { projectId, index, text, newText }) =>
       updateFile(data, projectId, (items) =>
-        items.map((item) => (item.index === index ? { ...item, text: newText } : item)),
+        items.map((item) =>
+          taskMatchesStaleGuard(item, index, text) ? { ...item, text: newText } : item,
+        ),
       ),
     setActionError,
   );
   const setNote = useTodoMutation(
     noteRpc,
-    (data, { projectId, index, note }) =>
+    (data, { projectId, index, text, note }) =>
       updateFile(data, projectId, (items) =>
-        items.map((item) => (item.index === index ? { ...item, note } : item)),
+        items.map((item) =>
+          taskMatchesStaleGuard(item, index, text) ? { ...item, note } : item,
+        ),
       ),
     setActionError,
   );
   const link = useTodoMutation(
     linkRpc,
-    (data, { projectId, index, workspaceId, workspaceLabel }) =>
+    (data, { projectId, index, text, workspaceId, workspaceLabel }) =>
       updateFile(data, projectId, (items) =>
         items.map((item) =>
-          item.index === index
+          taskMatchesStaleGuard(item, index, text)
             ? {
                 ...item,
                 workspaceId,
@@ -568,8 +472,10 @@ function useTodos() {
   );
   const remove = useTodoMutation(
     removeRpc,
-    (data, { projectId, index }) =>
-      updateFile(data, projectId, (items) => items.filter((item) => item.index !== index)),
+    (data, { projectId, index, text }) =>
+      updateFile(data, projectId, (items) =>
+        items.filter((item) => !taskMatchesStaleGuard(item, index, text)),
+      ),
     setActionError,
   );
   const move = useTodoMutation(moveRpc, moveInData, setActionError);
@@ -646,6 +552,86 @@ function measureWindow(view: View): Promise<{ x: number; y: number; w: number; h
   });
 }
 
+type TodoScrollContextValue = {
+  reveal(view: View): void;
+};
+
+const TodoScrollContext = createContext<TodoScrollContextValue | null>(null);
+
+/**
+ * Vertical scroller shared by todo surfaces. Rows ask it to reveal their
+ * expanded editing UI; measuring the scroller's own frame (instead of the
+ * whole screen) keeps the target inside the keyboard-shrunk visible area.
+ */
+function TodoScrollView({
+  children,
+  contentContainerStyle,
+}: {
+  children: ReactNode;
+  contentContainerStyle?: StyleProp<ViewStyle>;
+}) {
+  const scrollRef = useRef<NativeScrollView>(null);
+  const frameRef = useRef<View>(null);
+  const scrollOffsetRef = useRef(0);
+  const revealVersion = useRef(0);
+  const mounted = useRef(true);
+
+  useEffect(
+    () => () => {
+      mounted.current = false;
+      revealVersion.current += 1;
+    },
+    [],
+  );
+
+  const reveal = useCallback((view: View) => {
+    const scroller = scrollRef.current;
+    const frame = frameRef.current;
+    if (!scroller || !frame) return;
+    const version = ++revealVersion.current;
+    void Promise.all([measureWindow(view), measureWindow(frame)]).then(([target, container]) => {
+      if (!mounted.current || version !== revealVersion.current || !target || !container) return;
+      const nextY = scrollOffsetToReveal({
+        currentOffset: scrollOffsetRef.current,
+        containerTop: container.y,
+        containerHeight: container.h,
+        targetTop: target.y,
+        targetHeight: target.h,
+        topMargin: 10,
+        bottomMargin: 12,
+      });
+      if (Math.abs(nextY - scrollOffsetRef.current) > 1) {
+        scroller.scrollTo({ y: nextY, animated: true });
+      }
+    });
+  }, []);
+
+  const contextValue = useMemo(() => ({ reveal }), [reveal]);
+
+  return (
+    <TodoScrollContext.Provider value={contextValue}>
+      <View
+        ref={frameRef}
+        collapsable={false}
+        style={styles.fill}
+      >
+        <ScrollView
+          ref={scrollRef}
+          style={styles.fill}
+          contentContainerStyle={contentContainerStyle}
+          keyboardShouldPersistTaps="handled"
+          scrollEventThrottle={16}
+          onScroll={(event) => {
+            scrollOffsetRef.current = event.nativeEvent.contentOffset.y;
+          }}
+        >
+          {children}
+        </ScrollView>
+      </View>
+    </TodoScrollContext.Provider>
+  );
+}
+
 /**
  * Drag-and-drop for the todo rows of one surface. Rows arm on a long press,
  * after which the surface container owns the responder (above the ScrollView,
@@ -673,6 +659,7 @@ function TodoDragProvider({
   const zones = useRef(new Map<string, () => DragZone | null>());
   const zonesVersion = useRef(0);
   const measuredVersion = useRef(-1);
+  const rectRefreshVersion = useRef(0);
   const zoneRects = useRef<ZoneRect[]>([]);
   const containerRef = useRef<View>(null);
   const containerXYRef = useRef({ x: 0, y: 0 });
@@ -683,6 +670,8 @@ function TodoDragProvider({
   const onDropRef = useLatest(onDrop);
 
   const refreshRects = useCallback(async (group: DragGroup) => {
+    const refreshVersion = ++rectRefreshVersion.current;
+    const registryVersion = zonesVersion.current;
     const entries: { key: string; zone: DragZone }[] = [];
     for (const [key, get] of zones.current) {
       const zone = get();
@@ -694,7 +683,13 @@ function TodoDragProvider({
         return rect ? { key, ...zone, ...rect } : null;
       }),
     );
-    if (!dragRef.current) return;
+    if (
+      !dragRef.current ||
+      refreshVersion !== rectRefreshVersion.current ||
+      registryVersion !== zonesVersion.current
+    ) {
+      return;
+    }
     zoneRects.current = rects.filter((rect): rect is ZoneRect => rect !== null);
     measuredVersion.current = zonesVersion.current;
   }, []);
@@ -756,6 +751,7 @@ function TodoDragProvider({
           const target = dropRef.current;
           dragRef.current = null;
           dropRef.current = null;
+          rectRefreshVersion.current += 1;
           zoneRects.current = [];
           measuredVersion.current = -1;
           if (!active) return;
@@ -898,7 +894,7 @@ function Card({
   children,
 }: {
   theme: TodoTheme;
-  style?: object;
+  style?: StyleProp<ViewStyle>;
   children: ReactNode;
 }) {
   return (
@@ -946,39 +942,6 @@ function CountBadge({
   );
 }
 
-/** Shared small action button used in the expanded-row action bar. */
-function NoteActionButton({
-  theme,
-  icon,
-  label,
-  color,
-  accessibilityLabel,
-  onPress,
-}: {
-  theme: TodoTheme;
-  icon: string;
-  label?: string;
-  color: string;
-  accessibilityLabel: string;
-  onPress: () => void;
-}) {
-  return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={accessibilityLabel}
-      hitSlop={4}
-      onPress={onPress}
-      style={({ pressed }) => [
-        styles.noteActionButton,
-        pressed && { backgroundColor: theme.colors.surface2 },
-      ]}
-    >
-      <Icon name={icon} size={12} color={color} />
-      {label ? <Text style={[styles.rowActionText, { color }]}>{label}</Text> : null}
-    </Pressable>
-  );
-}
-
 function ProgressBar({ theme, done, total }: { theme: TodoTheme; done: number; total: number }) {
   return (
     <View style={[styles.progressTrack, { backgroundColor: theme.colors.surface2 }]}>
@@ -992,948 +955,6 @@ function ProgressBar({ theme, done, total }: { theme: TodoTheme; done: number; t
           },
         ]}
       />
-    </View>
-  );
-}
-
-function TodoRow({
-  item,
-  last,
-  theme,
-  file,
-  group,
-  todos,
-  showSource = false,
-  draggable = true,
-  currentWorkspace,
-  onOpenWorkspace,
-}: {
-  item: TodoItem;
-  last: boolean;
-  theme: TodoTheme;
-  file: TodoFile;
-  group: DragGroup;
-  todos: TodoActions;
-  /** Shows a subtle source badge when rows from multiple lists are combined (Reminders view). */
-  showSource?: boolean;
-  /** Disabled in chronological views where list-order drag targets do not apply. */
-  draggable?: boolean;
-  currentWorkspace?: WorkspaceBinding;
-  onOpenWorkspace?: (workspaceId: string) => void;
-}) {
-  const [expanded, setExpanded] = useState(false);
-  const [editingTitle, setEditingTitle] = useState(false);
-  const [draft, setDraft] = useState("");
-  const [draftNote, setDraftNote] = useState(item.note);
-  const [noteFocused, setNoteFocused] = useState(false);
-  const [panelHeight, setPanelHeight] = useState(0);
-  // Tracks the authoritative text/note for this row, including an optimistic
-  // edit committed earlier in the same gesture before React has re-rendered.
-  const currentText = useRef(item.text);
-  const currentNote = useRef(item.note);
-  const prevPropText = useRef(item.text);
-  const prevPropNote = useRef(item.note);
-  // Synchronous mirrors for active inline title editing so back-to-back
-  // onSubmitEditing → onBlur (or same-tick changes) never commit twice.
-  const editingTitleRef = useRef(false);
-  const draftRef = useRef("");
-  // The unmount cleanup sets this so an unmount blur (e.g. a removed row or
-  // filter switch) can never fire a stale edit. Escape sets it too, so the
-  // blur it triggers cancels the draft instead of committing it; focusing the
-  // input again clears it.
-  const committed = useRef(false);
-  const noteCommitted = useRef(false);
-  const titleInputRef = useRef<NativeTextInput>(null);
-  const noteInputRef = useRef<NativeTextInput>(null);
-  const expandAnim = useRef(new Animated.Value(0)).current;
-  const drag = useContext(TodoDragContext);
-  const openReminderPicker = useContext(ReminderPickerContext);
-  const registerZone = drag?.register;
-  const rowRef = useRef<View>(null);
-  const zoneKey = `${file.projectId ?? "inbox"}|${group}|${item.index}`;
-  const zoneData = useLatest({ file, group, item });
-  const lifted = drag?.dragging?.key === zoneKey;
-  const expandedRef = useLatest(expanded);
-  // Focus tracked in refs (not state) so blur → focus moves within the row
-  // can cancel a pending collapse without an extra render.
-  const titleFocused = useRef(false);
-  const noteFocusedRef = useRef(false);
-  const panelPressing = useRef(false);
-  const collapseTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const boundWorkspaceId = item.workspaceId;
-  const boundWorkspaceLabel = item.workspaceLabel ?? item.workspaceId;
-  const boundWorkspaceArchived = useBoundWorkspaceStatus(boundWorkspaceId) === "archived";
-  const canOpenBoundWorkspace = Boolean(
-    boundWorkspaceId &&
-      boundWorkspaceId !== currentWorkspace?.id &&
-      onOpenWorkspace &&
-      !boundWorkspaceArchived,
-  );
-  const reminder = useMemo(() => parseReminder(item.text), [item.text]);
-  const now = useNow(reminder !== null);
-  const bareText = useMemo(
-    () => (reminder ? stripReminder(item.text) : ""),
-    [item.text, reminder],
-  );
-  const displayText = bareText || item.text;
-  const canRemoveReminder = bareText !== "";
-  const reminderLabel = reminder ? formatReminderLabel(reminder.dueAt, now) : "";
-  const reminderColor = reminder ? reminderChipColor(theme, reminder.dueAt, item.done, now) : "";
-
-  const setDraftSync = (next: string) => {
-    draftRef.current = next;
-    setDraft(next);
-  };
-
-  // Idempotent: onSubmitEditing, onBlur, and panel actions can all call it, and
-  // only the first call during an active title edit fires `todos.edit`.
-  const commit = (): string => {
-    if (!editingTitleRef.current || committed.current) return currentText.current;
-    committed.current = true;
-    const prev = currentText.current;
-    const next = replaceTaskTitle(prev, draftRef.current);
-    if (next !== prev) {
-      currentText.current = next;
-      todos.edit(file, item.index, prev, next);
-      return next;
-    }
-    return prev;
-  };
-
-  const finishTitleEdit = (): string => {
-    titleFocused.current = false;
-    const text = commit();
-    if (editingTitleRef.current) {
-      editingTitleRef.current = false;
-      setEditingTitle(false);
-      titleInputRef.current?.blur();
-    }
-    return text;
-  };
-
-  const commitNote = () => {
-    if (noteCommitted.current) return;
-    noteCommitted.current = true;
-    const next = normalizeNoteText(draftNote);
-    if (next !== currentNote.current) {
-      currentNote.current = next;
-      todos.setNote(file, item.index, currentText.current, next);
-    }
-  };
-
-  // Commit both drafts and return the authoritative task text for the stale-guard.
-  const flushDrafts = (): string => {
-    const text = finishTitleEdit();
-    commitNote();
-    return text;
-  };
-
-  const applyReminder = (base: string, dueAt: number | null) => {
-    const next = setTaskReminder(base, dueAt);
-    if (!next || next === base) return;
-    if (currentText.current === base) currentText.current = next;
-    todos.edit(file, item.index, base, next);
-  };
-
-  const openTaskReminderModal = () => {
-    if (drag?.shouldIgnorePress()) return;
-    const base = expandedRef.current ? flushDrafts() : finishTitleEdit();
-    const current = parseReminder(base);
-    const bare = current ? stripReminder(base) : "";
-    openReminderPicker?.({
-      taskLabel: bare || base,
-      dueAt: current?.dueAt ?? null,
-      canRemove: bare !== "",
-      // This render's `applyReminder` pins file, index, and base, so if a poll
-      // shifts indices while the modal is open the server's stale-text guard
-      // rejects the edit instead of changing another row.
-      onSave: (dueAt) => applyReminder(base, dueAt),
-    });
-  };
-
-  useLayoutEffect(() => {
-    if (!registerZone || !draggable) return;
-    return registerZone(zoneKey, () => {
-      const view = rowRef.current;
-      const { file: zoneFile, group: zoneGroup, item: zoneItem } = zoneData.current;
-      return view
-        ? { kind: "row", group: zoneGroup, file: zoneFile, item: zoneItem, view }
-        : null;
-    });
-  }, [registerZone, zoneKey, draggable]);
-
-  // Props that differ from what this row last saw come from a poll, or from
-  // this row's own optimistic commit echoing back. While a draft is dirty we
-  // keep it and keep the stale guard text: rows are keyed by index, so a row
-  // whose props changed may now be a different task, and the server must
-  // refuse the commit rather than rename the wrong one.
-  if (item.text !== prevPropText.current || item.note !== prevPropNote.current) {
-    const dirty =
-      (editingTitle && normalizeTaskText(draft) !== taskDisplayTitle(currentText.current)) ||
-      normalizeNoteText(draftNote) !== currentNote.current;
-    if (!dirty) {
-      prevPropText.current = item.text;
-      prevPropNote.current = item.note;
-      currentText.current = item.text;
-      currentNote.current = item.note;
-      if (editingTitle) setDraftSync(taskDisplayTitle(item.text));
-      setDraftNote(item.note);
-    }
-  }
-
-  // Never let an unmount blur (e.g. a removed row or filter switch) fire a stale edit.
-  useLayoutEffect(
-    () => () => {
-      committed.current = true;
-      noteCommitted.current = true;
-      if (collapseTimer.current) clearTimeout(collapseTimer.current);
-    },
-    [],
-  );
-
-  useEffect(() => {
-    if (lifted && expandedRef.current) collapsePanel();
-  }, [lifted]);
-
-  useEffect(() => {
-    const animation = Animated.timing(expandAnim, {
-      toValue: expanded ? panelHeight : 0,
-      duration: 180,
-      easing: Easing.out(Easing.cubic),
-      useNativeDriver: false,
-    });
-    animation.start();
-    return () => animation.stop();
-  }, [expanded, panelHeight, expandAnim]);
-
-  // Title taps edit only the clean title text; an existing reminder token is
-  // preserved automatically unless the user types a new `!YYYY-MM-DD` token.
-  const beginTitleEdit = () => {
-    if (drag?.shouldIgnorePress()) return;
-    committed.current = false;
-    editingTitleRef.current = true;
-    setDraftSync(taskDisplayTitle(currentText.current));
-    setEditingTitle(true);
-  };
-
-  const cancelCollapse = () => {
-    if (collapseTimer.current) {
-      clearTimeout(collapseTimer.current);
-      collapseTimer.current = null;
-    }
-  };
-
-  // Idempotent close: commits both drafts and drops input focus so the
-  // keyboard goes away with the panel.
-  const collapsePanel = () => {
-    if (!expandedRef.current) return;
-    cancelCollapse();
-    panelPressing.current = false;
-    flushDrafts();
-    noteFocusedRef.current = false;
-    noteInputRef.current?.blur();
-    setExpanded(false);
-  };
-
-  // The delay lets a press on a panel action (delete, unlink, …) resolve
-  // before the row re-renders; active presses inside the panel pause it so
-  // noteInput.onBlur (which fires after pointerdown) cannot collapse mid-click.
-  const scheduleCollapse = () => {
-    cancelCollapse();
-    if (panelPressing.current) return;
-    collapseTimer.current = setTimeout(() => {
-      collapseTimer.current = null;
-      if (!titleFocused.current && !noteFocusedRef.current && !panelPressing.current) {
-        collapsePanel();
-      }
-    }, COLLAPSE_DELAY_MS);
-  };
-
-  const beginPanelPress = () => {
-    panelPressing.current = true;
-    cancelCollapse();
-  };
-
-  const endPanelPress = () => {
-    if (!panelPressing.current) return;
-    panelPressing.current = false;
-    if (!titleFocused.current && !noteFocusedRef.current) scheduleCollapse();
-  };
-
-  const toggleExpanded = () => {
-    if (drag?.shouldIgnorePress()) return;
-    if (expanded) {
-      collapsePanel();
-    } else {
-      cancelCollapse();
-      finishTitleEdit();
-      noteCommitted.current = false;
-      setDraftNote(currentNote.current);
-      setExpanded(true);
-      // Focus the note so the panel owns focus; clicking anywhere outside
-      // blurs it, which collapses the panel (scheduleCollapse).
-      noteInputRef.current?.focus();
-    }
-  };
-
-  const armRowDrag = (event: DragPointEvent) => {
-    if (!drag || !draggable || editingTitle) return;
-    const point = eventPoint(event);
-    if (point) drag.armDrag(zoneKey, point.x, point.y);
-  };
-
-  return (
-    <View
-      ref={rowRef}
-      collapsable={false}
-      style={[
-        !last && styles.divider,
-        { borderBottomColor: theme.colors.border },
-        lifted && styles.dragLifted,
-      ]}
-    >
-      <View
-        style={styles.row}
-        // Arming hangs off several input paths because hosts differ: pointer
-        // events cover mouse and Fabric touch, touch events cover legacy
-        // touch, and the responder-capture hook covers hosts that dispatch
-        // neither. None of them claim the gesture, so taps still reach the
-        // controls inside.
-        onStartShouldSetResponderCapture={(event) => {
-          armRowDrag(event);
-          return false;
-        }}
-        onPointerDown={armRowDrag}
-        onTouchStart={armRowDrag}
-      >
-        <Pressable
-          accessibilityRole="checkbox"
-          accessibilityState={{ checked: item.done }}
-          accessibilityLabel={`${item.done ? "Uncheck" : "Check off"} ${item.text}`}
-          hitSlop={8}
-          onPress={() => {
-            if (drag?.shouldIgnorePress()) return;
-            const text = flushDrafts();
-            todos.toggle(file, item.index, text);
-          }}
-          style={styles.checkboxHit}
-        >
-          <View
-            style={[
-              styles.checkbox,
-              {
-                borderColor: item.done ? theme.colors.accent : theme.colors.border,
-                backgroundColor: item.done ? theme.colors.accent : theme.colors.surface0,
-              },
-            ]}
-          >
-            {item.done ? (
-              <Icon name="Check" size={11} color={theme.colors.accentForeground} />
-            ) : null}
-          </View>
-        </Pressable>
-        <View style={styles.rowMain}>
-          {editingTitle ? (
-            <TextInput
-              ref={titleInputRef}
-              value={draft}
-              onChangeText={setDraftSync}
-              autoFocus
-              multiline
-              submitBehavior="blurAndSubmit"
-              onFocus={() => {
-                committed.current = false;
-                titleFocused.current = true;
-                cancelCollapse();
-              }}
-              onSubmitEditing={finishTitleEdit}
-              onBlur={() => {
-                finishTitleEdit();
-                scheduleCollapse();
-              }}
-              onKeyPress={({ nativeEvent }) => {
-                if (nativeEvent.key === "Escape") {
-                  // Cancel: the blur must not commit the dirty draft.
-                  committed.current = true;
-                  finishTitleEdit();
-                  scheduleCollapse();
-                }
-              }}
-              returnKeyType="done"
-              accessibilityLabel={`Edit ${item.text}`}
-              style={[styles.titleText, styles.editInput, { color: theme.colors.foreground }]}
-            />
-          ) : (
-            <View style={styles.rowTitle}>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={`Edit ${item.text}`}
-                onPress={beginTitleEdit}
-                style={styles.rowTitlePress}
-              >
-                <Text
-                  selectable={false}
-                  style={[
-                    styles.titleText,
-                    {
-                      color: item.done ? theme.colors.foregroundMuted : theme.colors.foreground,
-                      textDecorationLine: item.done ? "line-through" : "none",
-                    },
-                  ]}
-                >
-                  {displayText}
-                </Text>
-              </Pressable>
-              {reminder || showSource ? (
-                <View style={styles.itemMetaRow}>
-                  {reminder ? (
-                    <ReminderChip
-                      label={reminderLabel}
-                      color={reminderColor}
-                      onPress={openTaskReminderModal}
-                    />
-                  ) : null}
-                  {showSource ? (
-                    <View style={styles.itemSourceBadge}>
-                      <Icon
-                        name={file.projectId === null ? "Inbox" : "FolderGit2"}
-                        size={10}
-                        color={theme.colors.foregroundMuted}
-                      />
-                      <Text
-                        selectable={false}
-                        numberOfLines={1}
-                        style={[styles.itemSourceText, { color: theme.colors.foregroundMuted }]}
-                      >
-                        {file.label}
-                      </Text>
-                    </View>
-                  ) : null}
-                </View>
-              ) : null}
-              {item.note ? (
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={`Show details of ${item.text}`}
-                  onPress={() => {
-                    if (drag?.shouldIgnorePress()) return;
-                    if (!expanded) toggleExpanded();
-                  }}
-                  style={styles.rowTitlePress}
-                >
-                  <Text
-                    selectable={false}
-                    style={[styles.itemNote, { color: theme.colors.foregroundMuted }]}
-                  >
-                    {item.note}
-                  </Text>
-                </Pressable>
-              ) : null}
-              {boundWorkspaceId && boundWorkspaceLabel ? (
-                canOpenBoundWorkspace ? (
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={`Open workspace ${boundWorkspaceLabel}`}
-                    hitSlop={4}
-                    onPress={() => {
-                      if (!drag?.shouldIgnorePress()) onOpenWorkspace!(boundWorkspaceId);
-                    }}
-                    style={styles.itemWorkspaceLink}
-                  >
-                    <Icon name="Link2" size={11} color={theme.colors.accent} />
-                    <Text
-                      selectable={false}
-                      numberOfLines={1}
-                      style={[styles.itemWorkspaceText, { color: theme.colors.accent }]}
-                    >
-                      {boundWorkspaceLabel}
-                    </Text>
-                    <Icon name="ArrowUpRight" size={11} color={theme.colors.accent} />
-                  </Pressable>
-                ) : (
-                  <View
-                    accessibilityLabel={
-                      boundWorkspaceArchived
-                        ? `Workspace ${boundWorkspaceLabel} archived`
-                        : `Workspace ${boundWorkspaceLabel}`
-                    }
-                    style={styles.itemWorkspaceLink}
-                  >
-                    <Icon
-                      name={boundWorkspaceArchived ? "Archive" : "Link2"}
-                      size={11}
-                      color={theme.colors.foregroundMuted}
-                    />
-                    <Text
-                      selectable={false}
-                      numberOfLines={1}
-                      style={[
-                        styles.itemWorkspaceText,
-                        { color: theme.colors.foregroundMuted },
-                      ]}
-                    >
-                      {boundWorkspaceLabel}
-                    </Text>
-                  </View>
-                )
-              ) : null}
-            </View>
-          )}
-          <Pressable
-            accessibilityRole="button"
-            accessibilityState={{ expanded }}
-            accessibilityLabel={expanded ? `Close details of ${item.text}` : `Edit ${item.text}`}
-            hitSlop={8}
-            onPress={toggleExpanded}
-            style={styles.chevronButton}
-          >
-            <Icon
-              name={expanded ? "ChevronUp" : "Pencil"}
-              size={13}
-              color={theme.colors.foregroundMuted}
-            />
-          </Pressable>
-        </View>
-      </View>
-      <Animated.View
-        style={[
-          styles.rowExpand,
-          {
-            height: expandAnim,
-            opacity: expandAnim.interpolate({
-              inputRange: [0, Math.max(panelHeight, 1)],
-              outputRange: [0, 1],
-              extrapolate: "clamp",
-            }),
-          },
-        ]}
-      >
-        <View
-          style={styles.rowPanel}
-          onPointerDown={beginPanelPress}
-          onPointerUp={endPanelPress}
-          onPointerCancel={endPanelPress}
-          onPointerLeave={endPanelPress}
-          onTouchStart={beginPanelPress}
-          onTouchEnd={endPanelPress}
-          onTouchCancel={endPanelPress}
-          onLayout={(event) => {
-            const height = event.nativeEvent.layout.height;
-            if (height !== panelHeight) setPanelHeight(height);
-          }}
-        >
-          <TextInput
-            ref={noteInputRef}
-            value={draftNote}
-            onChangeText={(text) => {
-              noteCommitted.current = false;
-              setDraftNote(text);
-            }}
-            multiline
-            onFocus={() => {
-              noteCommitted.current = false;
-              setNoteFocused(true);
-              noteFocusedRef.current = true;
-              cancelCollapse();
-            }}
-            onBlur={() => {
-              setNoteFocused(false);
-              noteFocusedRef.current = false;
-              commitNote();
-              scheduleCollapse();
-            }}
-            onKeyPress={({ nativeEvent }) => {
-              if (nativeEvent.key === "Escape") {
-                noteCommitted.current = true;
-                setDraftNote(currentNote.current);
-                noteInputRef.current?.blur();
-              }
-            }}
-            placeholder="Add a note…"
-            placeholderTextColor={theme.colors.foregroundMuted}
-            accessibilityLabel={`Note for ${item.text}`}
-            style={[
-              styles.noteInput,
-              {
-                color: theme.colors.foreground,
-                backgroundColor: theme.colors.surface0,
-                borderColor: noteFocused ? theme.colors.accent : theme.colors.border,
-              },
-            ]}
-          />
-          <View style={[styles.spacedRow, styles.noteActions]}>
-            <View style={styles.noteActionsLeft}>
-              {reminder ? (
-                <View
-                  style={[
-                    styles.noteLinkGroup,
-                    styles.noteReminderGroup,
-                    { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-                  ]}
-                >
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={`Change reminder ${reminderLabel}`}
-                    hitSlop={{ top: 4, bottom: 4, left: 4, right: 0 }}
-                    onPress={openTaskReminderModal}
-                    style={({ pressed }) => [
-                      styles.noteActionButton,
-                      canRemoveReminder && styles.noteLinkOpen,
-                      pressed && { backgroundColor: theme.colors.surface2 },
-                    ]}
-                  >
-                    <Icon name="Bell" size={12} color={reminderColor} />
-                    <Text
-                      numberOfLines={1}
-                      style={[styles.rowActionText, styles.noteLinkLabel, { color: reminderColor }]}
-                    >
-                      {reminderLabel}
-                    </Text>
-                  </Pressable>
-                  {canRemoveReminder ? (
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel="Remove reminder"
-                      hitSlop={{ top: 4, bottom: 4, left: 2, right: 6 }}
-                      onPress={() => {
-                        applyReminder(flushDrafts(), null);
-                      }}
-                      style={({ pressed }) => [
-                        styles.noteUnlinkButton,
-                        pressed && { backgroundColor: theme.colors.surface2 },
-                      ]}
-                    >
-                      <Icon name="X" size={11} color={theme.colors.foregroundMuted} />
-                    </Pressable>
-                  ) : null}
-                </View>
-              ) : (
-                <NoteActionButton
-                  theme={theme}
-                  icon="Bell"
-                  label="Remind"
-                  color={theme.colors.foregroundMuted}
-                  accessibilityLabel={`Set reminder for ${displayText}`}
-                  onPress={openTaskReminderModal}
-                />
-              )}
-              {boundWorkspaceId && boundWorkspaceLabel ? (
-                canOpenBoundWorkspace ? (
-                  <View style={styles.noteLinkGroup}>
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel={`Open workspace ${boundWorkspaceLabel}`}
-                      hitSlop={4}
-                      onPress={() => {
-                        flushDrafts();
-                        onOpenWorkspace!(boundWorkspaceId);
-                      }}
-                      style={({ pressed }) => [
-                        styles.noteActionButton,
-                        styles.noteLinkOpen,
-                        pressed && { backgroundColor: theme.colors.surface2 },
-                      ]}
-                    >
-                      <Icon name="Link2" size={12} color={theme.colors.accent} />
-                      <Text
-                        numberOfLines={1}
-                        style={[
-                          styles.rowActionText,
-                          styles.noteLinkLabel,
-                          { color: theme.colors.accent },
-                        ]}
-                      >
-                        {boundWorkspaceLabel}
-                      </Text>
-                      <Icon name="ArrowUpRight" size={11} color={theme.colors.accent} />
-                    </Pressable>
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel={`Unlink workspace ${boundWorkspaceLabel}`}
-                      hitSlop={4}
-                      onPress={() => {
-                        todos.link(file, item.index, flushDrafts(), null);
-                      }}
-                      style={({ pressed }) => [
-                        styles.noteUnlinkButton,
-                        pressed && { backgroundColor: theme.colors.surface2 },
-                      ]}
-                    >
-                      <Icon name="X" size={11} color={theme.colors.foregroundMuted} />
-                    </Pressable>
-                  </View>
-                ) : (
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={`Unlink workspace ${boundWorkspaceLabel}`}
-                    hitSlop={4}
-                    onPress={() => {
-                      todos.link(file, item.index, flushDrafts(), null);
-                    }}
-                    style={({ pressed }) => [
-                      styles.noteActionButton,
-                      styles.noteLinkGroup,
-                      pressed && { backgroundColor: theme.colors.surface2 },
-                    ]}
-                  >
-                    <Icon
-                      name={boundWorkspaceArchived ? "Archive" : "Link2"}
-                      size={12}
-                      color={
-                        boundWorkspaceArchived ? theme.colors.foregroundMuted : theme.colors.accent
-                      }
-                    />
-                    <Text
-                      numberOfLines={1}
-                      style={[
-                        styles.rowActionText,
-                        styles.noteLinkLabel,
-                        {
-                          color: boundWorkspaceArchived
-                            ? theme.colors.foregroundMuted
-                            : theme.colors.accent,
-                        },
-                      ]}
-                    >
-                      {boundWorkspaceLabel}
-                    </Text>
-                    <Icon name="X" size={11} color={theme.colors.foregroundMuted} />
-                  </Pressable>
-                )
-              ) : currentWorkspace ? (
-                <NoteActionButton
-                  theme={theme}
-                  icon="Link2"
-                  label="Link workspace"
-                  color={theme.colors.foregroundMuted}
-                  accessibilityLabel={`Link workspace ${currentWorkspace.label}`}
-                  onPress={() => {
-                    todos.link(file, item.index, flushDrafts(), currentWorkspace);
-                  }}
-                />
-              ) : null}
-            </View>
-            <NoteActionButton
-              theme={theme}
-              icon="Trash2"
-              color={theme.colors.statusDanger}
-              accessibilityLabel={`Delete ${item.text}`}
-              onPress={() => {
-                committed.current = true;
-                noteCommitted.current = true;
-                todos.remove(file, item.index, currentText.current);
-                // Rows are keyed by index, so the next task takes over this
-                // row: close the panel instead of leaving it open on that task.
-                collapsePanel();
-              }}
-            />
-          </View>
-        </View>
-      </Animated.View>
-    </View>
-  );
-}
-
-/** Rows for one file; `last` marks whether the final row ends the card (no divider). */
-function TodoRows({
-  items,
-  file,
-  group,
-  theme,
-  todos,
-  last,
-  currentWorkspace,
-  onOpenWorkspace,
-}: {
-  items: TodoItem[];
-  file: TodoFile;
-  group: DragGroup;
-  theme: TodoTheme;
-  todos: TodoActions;
-  last: boolean;
-  currentWorkspace?: WorkspaceBinding;
-  onOpenWorkspace?: (workspaceId: string) => void;
-}) {
-  return items.map((item, idx) => (
-    <TodoRow
-      key={item.index}
-      item={item}
-      last={last && idx === items.length - 1}
-      theme={theme}
-      file={file}
-      group={group}
-      todos={todos}
-      currentWorkspace={currentWorkspace}
-      onOpenWorkspace={onOpenWorkspace}
-    />
-  ));
-}
-
-function TodoSection({
-  file,
-  theme,
-  todos,
-  compactHeader = false,
-  currentWorkspace,
-  onOpenWorkspace,
-}: {
-  file: TodoFile;
-  theme: TodoTheme;
-  todos: TodoActions;
-  compactHeader?: boolean;
-  currentWorkspace?: WorkspaceBinding;
-  onOpenWorkspace?: (workspaceId: string) => void;
-}) {
-  const [showDone, setShowDone] = useState(false);
-  const openItems = file.items.filter((item) => !item.done);
-  const doneItems = file.items.filter((item) => item.done);
-  const total = file.items.length;
-  const isInbox = file.projectId === null;
-  const drag = useContext(TodoDragContext);
-  const registerZone = drag?.register;
-  // The whole section (header + card) is the "append at end" zone for both
-  // groups; row zones take priority for precise positions. This also lets a
-  // done item drop into a file that has no completed items yet.
-  const sectionRef = useRef<View>(null);
-  const zoneFile = useLatest(file);
-  const baseKey = `${file.projectId ?? "inbox"}|${file.path}`;
-
-  useLayoutEffect(() => {
-    if (!registerZone) return;
-    const endZone = (group: DragGroup) => () =>
-      sectionRef.current
-        ? { kind: "end" as const, group, file: zoneFile.current, item: null, view: sectionRef.current }
-        : null;
-    const offOpen = registerZone(`${baseKey}|end|open`, endZone("open"));
-    const offDone = registerZone(`${baseKey}|end|done`, endZone("done"));
-    return () => {
-      offOpen();
-      offDone();
-    };
-  }, [registerZone, baseKey]);
-
-  return (
-    <View ref={sectionRef} collapsable={false} style={styles.section}>
-      {compactHeader ? (
-        <View style={styles.compactHeader}>
-          <View style={styles.spacedRow}>
-            <Text style={[styles.compactStatus, { color: theme.colors.foreground }]}>
-              {openItems.length === 0 && total > 0 ? "All done" : `${openItems.length} remaining`}
-            </Text>
-            {doneItems.length > 0 ? (
-              <Text style={[styles.compactDoneCount, { color: theme.colors.foregroundMuted }]}>
-                {doneItems.length}/{total} completed
-              </Text>
-            ) : null}
-          </View>
-          <ProgressBar theme={theme} done={doneItems.length} total={total} />
-        </View>
-      ) : (
-        <View style={styles.sectionHeader}>
-          <View
-            style={[
-              styles.sectionIcon,
-              { backgroundColor: isInbox ? theme.colors.accent : theme.colors.surface2 },
-            ]}
-          >
-            <Icon
-              name={isInbox ? "Inbox" : "FolderGit2"}
-              size={14}
-              color={isInbox ? theme.colors.accentForeground : theme.colors.foreground}
-            />
-          </View>
-          <View style={styles.sectionTitleBlock}>
-            <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]} numberOfLines={1}>
-              {file.label}
-            </Text>
-            <Text
-              style={[styles.sectionPath, { color: theme.colors.foregroundMuted }]}
-              numberOfLines={1}
-              ellipsizeMode="middle"
-            >
-              {isInbox ? "~/TODO.md" : file.path}
-            </Text>
-          </View>
-          {openItems.length > 0 ? (
-            <CountBadge theme={theme} count={openItems.length} foreground />
-          ) : (
-            <Icon name="CheckCircle2" size={15} color={theme.colors.statusSuccess} />
-          )}
-          {file.workspaceId && onOpenWorkspace ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={`Open ${file.label}`}
-              hitSlop={6}
-              onPress={() => onOpenWorkspace(file.workspaceId!)}
-              style={[styles.openWorkspaceButton, { borderColor: theme.colors.border }]}
-            >
-              <Icon name="ArrowUpRight" size={13} color={theme.colors.foregroundMuted} />
-            </Pressable>
-          ) : null}
-        </View>
-      )}
-
-      {file.error ? (
-        <EmptyCard theme={theme} text={file.error} danger />
-      ) : total === 0 ? (
-        <EmptyCard theme={theme} text="No tasks yet — add one above." />
-      ) : (
-        <Card theme={theme}>
-          <TodoRows
-            items={openItems}
-            file={file}
-            group="open"
-            theme={theme}
-            todos={todos}
-            last={doneItems.length === 0}
-            currentWorkspace={currentWorkspace}
-            onOpenWorkspace={onOpenWorkspace}
-          />
-          {doneItems.length > 0 ? (
-            <View>
-              <View
-                style={[
-                  styles.spacedRow,
-                  styles.completedBar,
-                  showDone && styles.divider,
-                  {
-                    backgroundColor: theme.colors.surface0,
-                    borderBottomColor: theme.colors.border,
-                  },
-                ]}
-              >
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={showDone ? "Hide completed tasks" : "Show completed tasks"}
-                  onPress={() => setShowDone((prev) => !prev)}
-                  style={styles.completedToggle}
-                >
-                  <Icon
-                    name={showDone ? "ChevronDown" : "ChevronRight"}
-                    size={13}
-                    color={theme.colors.foregroundMuted}
-                  />
-                  <Text style={[styles.completedText, { color: theme.colors.foregroundMuted }]}>
-                    Completed · {doneItems.length}
-                  </Text>
-                </Pressable>
-              </View>
-              {showDone ? (
-                <TodoRows
-                  items={doneItems}
-                  file={file}
-                  group="done"
-                  theme={theme}
-                  todos={todos}
-                  last
-                  currentWorkspace={currentWorkspace}
-                  onOpenWorkspace={onOpenWorkspace}
-                />
-              ) : null}
-            </View>
-          ) : null}
-        </Card>
-      )}
     </View>
   );
 }
@@ -1968,32 +989,6 @@ function reminderChipColor(theme: TodoTheme, dueAt: number, done: boolean, now: 
   return toneColor(theme, urgency === "overdue" ? "danger" : urgency === "soon" ? "warning" : "muted");
 }
 
-/** Clickable reminder chip shown under a task title; tapping opens the scheduler directly. */
-function ReminderChip({
-  label,
-  color,
-  onPress,
-}: {
-  label: string;
-  color: string;
-  onPress?: () => void;
-}) {
-  return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={`Reminder ${label}. Tap to edit`}
-      hitSlop={4}
-      onPress={onPress}
-      style={({ pressed }) => [styles.itemReminder, pressed && { opacity: 0.7 }]}
-    >
-      <Icon name="Bell" size={11} color={color} />
-      <Text selectable={false} style={[styles.itemReminderText, { color }]}>
-        {label}
-      </Text>
-    </Pressable>
-  );
-}
-
 const CALENDAR_WEEKDAYS = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"] as const;
 const CALENDAR_NAV_BUTTONS = [
   { delta: -1, label: "Previous month", icon: "ChevronLeft" },
@@ -2023,6 +1018,27 @@ function seedReminderPicker(dueAt: number | null, now: number) {
 }
 
 function ReminderPickerContent({
+  theme,
+  request,
+  onClose,
+}: {
+  theme: TodoTheme;
+  request: ReminderPickerRequest;
+  onClose: () => void;
+}) {
+  return (
+    <Modal.Content contentContainerStyle={styles.reminderModalContent}>
+      <ReminderPickerForm theme={theme} request={request} onClose={onClose} />
+    </Modal.Content>
+  );
+}
+
+/**
+ * The reminder scheduler body, shared between the full modal and the paper
+ * card's inline popover. Keyed by mount: seeds its date/time draft from the
+ * request once, so remounting a row's popover always starts fresh.
+ */
+function ReminderPickerForm({
   theme,
   request,
   onClose,
@@ -2137,7 +1153,7 @@ function ReminderPickerContent({
   );
 
   return (
-    <Modal.Content contentContainerStyle={styles.reminderModalContent}>
+    <>
       {request.taskLabel ? (
         <Text
           numberOfLines={1}
@@ -2448,7 +1464,7 @@ function ReminderPickerContent({
           </Text>
         </Pressable>
       </View>
-    </Modal.Content>
+    </>
   );
 }
 
@@ -2525,7 +1541,7 @@ function ScheduledGroupSection({
       </View>
       <Card theme={theme}>
         {entries.map((entry, idx) => (
-          <TodoRow
+          <PaperTodoRow
             key={`${entry.file.path}|${entry.item.index}`}
             item={entry.item}
             last={idx === entries.length - 1}
@@ -2533,7 +1549,7 @@ function ScheduledGroupSection({
             file={entry.file}
             group="open"
             todos={todos}
-            showSource
+            sourceLabel={entry.file.label}
             draggable={false}
             onOpenWorkspace={onOpenWorkspace}
           />
@@ -2572,6 +1588,1236 @@ function EmptyCard({
         {text}
       </Text>
     </Card>
+  );
+}
+
+
+type PaperPopoverRequest = {
+  /** Row key that owns the floating popover; stale rows cannot dismiss another row's popover. */
+  owner: string;
+  anchor: { x: number; y: number };
+  width: number;
+  content: ReactNode;
+};
+
+/** Panel-owned floating popover channel: rows post dropdown-style tool popovers
+ * here so they render above the panel (escaping the section card's clipped
+ * bounds), anchored at the press point. */
+const PaperPopoverContext = createContext<(request: PaperPopoverRequest | null, owner?: string) => void>(() => {});
+
+/**
+ * Floating dropdown surface anchored at the press point. Renders invisible
+ * until both the host frame and the content size are measured, then places the
+ * popover with `floatingPopoverPosition` (below the anchor, flipping above and
+ * clamping inside the host). Height is capped to the host so tall content
+ * scrolls instead of overflowing the panel.
+ */
+function PaperPopoverSurface({
+  theme,
+  request,
+  hostRef,
+  contentRef,
+}: {
+  theme: TodoTheme;
+  request: PaperPopoverRequest;
+  hostRef: { current: View | null };
+  contentRef: { current: View | null };
+}) {
+  const [frame, setFrame] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
+  const [size, setSize] = useState<{ w: number; h: number } | null>(null);
+
+  useEffect(() => {
+    setFrame(null);
+    setSize(null);
+    let alive = true;
+    const host = hostRef.current;
+    if (!host) return;
+    void measureWindow(host).then((rect) => {
+      if (alive && rect) setFrame(rect);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [request, hostRef]);
+
+  const maxHeight = frame ? Math.max(frame.h - 12, 120) : 320;
+  const width = frame ? Math.min(request.width, Math.max(frame.w - 12, 120)) : request.width;
+  let position: { left: number; top: number; opacity: number };
+  if (frame && size) {
+    const { x, y } = floatingPopoverPosition({
+      anchor: { x: request.anchor.x - frame.x, y: request.anchor.y - frame.y },
+      host: { w: frame.w, h: frame.h },
+      size,
+    });
+    position = { left: x, top: y, opacity: 1 };
+  } else {
+    position = { left: 0, top: -10000, opacity: 0 };
+  }
+
+  return (
+    <View pointerEvents="box-none" style={StyleSheet.absoluteFill}>
+      <View
+        ref={contentRef}
+        collapsable={false}
+        onLayout={(event) => {
+          const { width: w, height: h } = event.nativeEvent.layout;
+          setSize((current) =>
+            current && Math.abs(current.w - w) <= 1 && Math.abs(current.h - h) <= 1
+              ? current
+              : { w, h },
+          );
+        }}
+        style={[
+          styles.paperFloatPopover,
+          {
+            backgroundColor: theme.colors.surface0,
+            borderColor: theme.colors.border,
+            width,
+            ...position,
+          },
+        ]}
+      >
+        <ScrollView
+          style={{ maxHeight }}
+          contentContainerStyle={styles.paperFloatPopoverContent}
+          keyboardShouldPersistTaps="handled"
+        >
+          {request.content}
+        </ScrollView>
+      </View>
+    </View>
+  );
+}
+
+const PaperEditingContext = createContext<{
+  openKey: string | null;
+  openRow: (key: string, view: View | null) => void;
+  closeRow: (key: string) => void;
+} | null>(null);
+
+/**
+ * Owns the open-card and tool-popover state for a paper list surface. The root
+ * view observes taps so a tap outside the open card (and its popover) closes
+ * the card; scrolls and drags move past the slop and never close it.
+ */
+function PaperEditingSurface({ theme, children }: { theme: TodoTheme; children: ReactNode }) {
+  // The open card's row view is kept alongside its key so a tap anywhere in the
+  // surface can be hit-tested against the card: taps outside it close the card.
+  const [openRow, setOpenRow] = useState<{ key: string; view: View | null } | null>(null);
+  const openRowLatest = useLatest(openRow);
+  const touchStartRef = useRef<{ x: number; y: number } | null>(null);
+  const dismissVersion = useRef(0);
+  const [popover, setPopover] = useState<PaperPopoverRequest | null>(null);
+  const popoverLatest = useLatest(popover);
+  const popoverViewRef = useRef<View>(null);
+  const hostRef = useRef<View>(null);
+
+  // Tool popovers belong to the open card: no open card, no popover.
+  useEffect(() => {
+    if (openRow === null) setPopover(null);
+  }, [openRow]);
+
+  const presentPopover = useCallback((request: PaperPopoverRequest | null, owner?: string) => {
+    setPopover((current) => {
+      // Rows close asynchronously when another card takes over. Without an
+      // ownership check, the old row's cleanup would erase the new row's
+      // just-opened tool popover.
+      if (request === null && owner !== undefined) return clearOwnedPopover(current, owner);
+      return request;
+    });
+  }, []);
+
+  const openPaperRow = useCallback((key: string, view: View | null) => {
+    setOpenRow({ key, view });
+  }, []);
+  const closePaperRow = useCallback((key: string) => {
+    setOpenRow((current) => (current?.key === key ? null : current));
+  }, []);
+
+  const observeTouchStart = useCallback((event: DragPointEvent) => {
+    touchStartRef.current = eventPoint(event);
+  }, []);
+
+  // Tap-outside dismissal, evaluated at touch end so scrolling (which moves
+  // past the slop) never closes the card. The measure is async, so a version
+  // counter plus the open-key check make sure only the latest tap's verdict
+  // lands, and only if the same card is still open.
+  const observeTouchEnd = useCallback(
+    (event: DragPointEvent) => {
+      const start = touchStartRef.current;
+      touchStartRef.current = null;
+      const end = eventPoint(event);
+      const current = openRowLatest.current;
+      if (!start || !end || !current?.view) return;
+      if (Math.abs(end.x - start.x) > DRAG_SLOP_PX || Math.abs(end.y - start.y) > DRAG_SLOP_PX) {
+        return;
+      }
+      const version = ++dismissVersion.current;
+      const popoverView = popoverLatest.current ? popoverViewRef.current : null;
+      void Promise.all([
+        measureWindow(current.view),
+        popoverView ? measureWindow(popoverView) : Promise.resolve(null),
+      ]).then(([rect, popoverRect]) => {
+        if (!rect || version !== dismissVersion.current) return;
+        const stillOpen = openRowLatest.current;
+        if (!stillOpen || stillOpen.key !== current.key) return;
+        const insideCard = pointInsideRect(end, rect, 2);
+        const insidePopover = popoverRect !== null && pointInsideRect(end, popoverRect, 2);
+        if (!insideCard && !insidePopover) {
+          setOpenRow((now) => (now?.key === current.key ? null : now));
+        }
+      });
+    },
+    [openRowLatest, popoverLatest],
+  );
+
+  const editingApi = useMemo(
+    () => ({ openKey: openRow?.key ?? null, openRow: openPaperRow, closeRow: closePaperRow }),
+    [openRow, openPaperRow, closePaperRow],
+  );
+
+  return (
+    <PaperEditingContext.Provider value={editingApi}>
+      <PaperPopoverContext.Provider value={presentPopover}>
+        <View
+          ref={hostRef}
+          collapsable={false}
+          style={styles.fill}
+          onTouchStart={observeTouchStart}
+          onPointerDown={observeTouchStart}
+          onTouchEnd={observeTouchEnd}
+          onPointerUp={observeTouchEnd}
+        >
+          {children}
+          {popover ? (
+            <PaperPopoverSurface
+              theme={theme}
+              request={popover}
+              hostRef={hostRef}
+              contentRef={popoverViewRef}
+            />
+          ) : null}
+        </View>
+      </PaperPopoverContext.Provider>
+    </PaperEditingContext.Provider>
+  );
+}
+
+function PaperMetaChip({
+  theme,
+  icon,
+  label,
+  color,
+  onPress,
+  accessibilityLabel,
+}: {
+  theme: TodoTheme;
+  icon: string;
+  label: string;
+  color: string;
+  onPress?: (event: DragPointEvent) => void;
+  accessibilityLabel: string;
+}) {
+  const content = (
+    <>
+      <Icon name={icon} size={11} color={color} />
+      <Text
+        selectable={false}
+        numberOfLines={1}
+        style={[styles.paperMetaChipText, { color }]}
+      >
+        {label}
+      </Text>
+    </>
+  );
+  const chipStyle = [
+    styles.paperMetaChip,
+    { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+  ];
+  if (!onPress) return <View style={chipStyle}>{content}</View>;
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={accessibilityLabel}
+      hitSlop={4}
+      onPress={onPress}
+      style={({ pressed }) => [chipStyle, pressed && { backgroundColor: theme.colors.surface2 }]}
+    >
+      {content}
+    </Pressable>
+  );
+}
+
+function PaperIconButton({
+  theme,
+  icon,
+  accessibilityLabel,
+  onPress,
+  active = false,
+  disabled = false,
+}: {
+  theme: TodoTheme;
+  icon: string;
+  accessibilityLabel: string;
+  onPress: (event: DragPointEvent) => void;
+  active?: boolean;
+  disabled?: boolean;
+}) {
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={accessibilityLabel}
+      accessibilityState={{ disabled }}
+      disabled={disabled}
+      hitSlop={5}
+      onPress={onPress}
+      style={({ pressed }) => [
+        styles.paperIconButton,
+        {
+          backgroundColor:
+            active || pressed ? theme.colors.surface2 : theme.colors.surface0,
+          opacity: disabled ? 0.35 : 1,
+        },
+      ]}
+    >
+      <Icon
+        name={icon}
+        size={15}
+        color={active ? theme.colors.accent : theme.colors.foregroundMuted}
+      />
+    </Pressable>
+  );
+}
+
+function PaperMenuContent({
+  theme,
+  itemLabel,
+  onDelete,
+}: {
+  theme: TodoTheme;
+  itemLabel: string;
+  onDelete: () => void;
+}) {
+  const [armed, setArmed] = useState(false);
+
+  useEffect(() => {
+    if (!armed) return;
+    const timer = setTimeout(() => setArmed(false), 3500);
+    return () => clearTimeout(timer);
+  }, [armed]);
+
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={armed ? `Confirm delete ${itemLabel}` : `Delete ${itemLabel}`}
+      onPress={() => {
+        if (!armed) {
+          setArmed(true);
+          return;
+        }
+        onDelete();
+      }}
+      style={({ pressed }) => [
+        styles.paperMenuButton,
+        pressed && { backgroundColor: theme.colors.surface2 },
+      ]}
+    >
+      <Icon name="Trash2" size={13} color={theme.colors.statusDanger} />
+      <Text style={[styles.paperMenuText, { color: theme.colors.statusDanger }]}>
+        {armed ? "Confirm delete" : "Delete task"}
+      </Text>
+    </Pressable>
+  );
+}
+
+function PaperTodoRow({
+  item,
+  last,
+  theme,
+  file,
+  group,
+  todos,
+  currentWorkspace,
+  onOpenWorkspace,
+  compact = false,
+  draggable = true,
+  editingMode = "inline",
+  onRequestEdit,
+  sourceLabel,
+}: {
+  item: TodoItem;
+  last: boolean;
+  theme: TodoTheme;
+  file: TodoFile;
+  group: DragGroup;
+  todos: TodoActions;
+  currentWorkspace?: WorkspaceBinding;
+  onOpenWorkspace?: (workspaceId: string) => void;
+  compact?: boolean;
+  draggable?: boolean;
+  editingMode?: PaperRowEditingMode;
+  onRequestEdit?: (item: TodoItem) => void;
+  sourceLabel?: string;
+}) {
+  const [activeTool, setActiveTool] = useState<"menu" | "reminder" | null>(null);
+  const [editingField, setEditingField] = useState<"title" | "note" | null>(null);
+  const [titleDraft, setTitleDraft] = useState(() => taskDisplayTitle(item.text));
+  const [noteDraft, setNoteDraft] = useState(item.note);
+  const currentText = useRef(item.text);
+  const currentNote = useRef(item.note);
+  const suppressCommit = useRef(false);
+  const prevPropText = useRef(item.text);
+  const prevPropNote = useRef(item.note);
+  const titleDraftRef = useRef(titleDraft);
+  const noteDraftRef = useRef(item.note);
+  const titleInputRef = useRef<NativeTextInput>(null);
+  const noteInputRef = useRef<NativeTextInput>(null);
+  const rowRef = useRef<View>(null);
+  const lastTapRef = useRef<TapTracker | null>(null);
+  const drag = useContext(TodoDragContext);
+  const scroll = useContext(TodoScrollContext);
+  const showPopover = useContext(PaperPopoverContext);
+  const zoneKey = `${file.projectId ?? "inbox"}|${group}|${item.index}`;
+  const editing = useContext(PaperEditingContext);
+  const closeRowLatest = useLatest(editing?.closeRow);
+  const open = editingMode === "inline" && editing?.openKey === zoneKey;
+  const zoneData = useLatest({ file, group, item });
+  const lifted = drag?.dragging?.key === zoneKey;
+  const boundWorkspaceId = item.workspaceId;
+  const boundWorkspaceLabel = item.workspaceLabel ?? item.workspaceId;
+  const boundWorkspaceArchived = useBoundWorkspaceStatus(boundWorkspaceId) === "archived";
+  const canOpenBoundWorkspace = Boolean(
+    boundWorkspaceId &&
+      boundWorkspaceId !== currentWorkspace?.id &&
+      onOpenWorkspace &&
+      !boundWorkspaceArchived,
+  );
+  const reminder = useMemo(() => parseReminder(item.text), [item.text]);
+  const now = useNow(reminder !== null);
+  const displayText = useMemo(() => taskDisplayTitle(item.text), [item.text]);
+  const reminderLabel = reminder ? formatReminderLabel(reminder.dueAt, now) : "";
+  const reminderColor = reminder ? reminderChipColor(theme, reminder.dueAt, item.done, now) : "";
+  const noteMirrorText =
+    noteDraft.length === 0 ? "\u00a0" : noteDraft.endsWith("\n") ? `${noteDraft}\u00a0` : noteDraft;
+
+  const setTitleDraftSync = (next: string) => {
+    titleDraftRef.current = next;
+    setTitleDraft(next);
+  };
+
+  const setNoteDraftSync = (next: string) => {
+    noteDraftRef.current = next;
+    setNoteDraft(next);
+  };
+
+  const commitTitle = () => {
+    if (suppressCommit.current) return;
+    const prev = currentText.current;
+    const next = replaceTaskTitle(prev, titleDraftRef.current);
+    if (next === prev) {
+      if (!normalizeTaskText(titleDraftRef.current)) {
+        setTitleDraftSync(taskDisplayTitle(prev));
+      }
+      return;
+    }
+    currentText.current = next;
+    todos.edit(file, item.index, prev, next);
+  };
+
+  const commitNote = () => {
+    if (suppressCommit.current) return;
+    const next = normalizeNoteText(noteDraftRef.current);
+    if (next === currentNote.current) return;
+    currentNote.current = next;
+    todos.setNote(file, item.index, currentText.current, next);
+  };
+
+  const flushDrafts = () => {
+    commitTitle();
+    commitNote();
+    return currentText.current;
+  };
+
+  const applyReminder = (base: string, dueAt: number | null) => {
+    const next = setTaskReminder(base, dueAt);
+    if (!next || next === base) return;
+    if (currentText.current === base) currentText.current = next;
+    setTitleDraftSync(taskDisplayTitle(next));
+    todos.edit(file, item.index, base, next);
+  };
+
+  const closeToolPopover = () => {
+    setActiveTool(null);
+    showPopover(null, zoneKey);
+  };
+
+  const saveReminderFromPopover = (dueAt: number | null) => {
+    const base = flushDrafts();
+    applyReminder(base, dueAt);
+  };
+
+  const deleteTask = () => {
+    const text = flushDrafts();
+    todos.remove(file, item.index, text);
+    closeToolPopover();
+    editing?.closeRow(zoneKey);
+  };
+
+  const presentReminderTool = (anchor: { x: number; y: number }) => {
+    flushDrafts();
+    setActiveTool("reminder");
+    showPopover({
+      owner: zoneKey,
+      anchor,
+      width: 300,
+      content: (
+        <ReminderPickerForm
+          theme={theme}
+          request={{
+            dueAt: parseReminder(currentText.current)?.dueAt ?? null,
+            canRemove: stripReminder(currentText.current) !== "",
+            onSave: saveReminderFromPopover,
+          }}
+          onClose={closeToolPopover}
+        />
+      ),
+    });
+  };
+
+  const toggleReminderTool = (event: DragPointEvent) => {
+    if (drag?.shouldIgnorePress()) return;
+    if (activeTool === "reminder") {
+      closeToolPopover();
+      return;
+    }
+    const anchor = eventPoint(event);
+    if (anchor) presentReminderTool(anchor);
+  };
+
+  const openReminderTool = (event: DragPointEvent) => {
+    if (editingMode === "external" || drag?.shouldIgnorePress()) return;
+    const anchor = eventPoint(event);
+    if (!anchor) return;
+    editing?.openRow(zoneKey, rowRef.current);
+    presentReminderTool(anchor);
+  };
+
+  const toggleMenuTool = (event: DragPointEvent) => {
+    if (drag?.shouldIgnorePress()) return;
+    if (activeTool === "menu") {
+      closeToolPopover();
+      return;
+    }
+    const anchor = eventPoint(event);
+    if (!anchor) return;
+    setActiveTool("menu");
+    showPopover({
+      owner: zoneKey,
+      anchor,
+      width: 170,
+      content: <PaperMenuContent theme={theme} itemLabel={item.text} onDelete={deleteTask} />,
+    });
+  };
+
+  useLayoutEffect(
+    () => () => {
+      suppressCommit.current = true;
+    },
+    [],
+  );
+
+  useLayoutEffect(() => {
+    if (!drag?.register || !draggable) return;
+    return drag.register(zoneKey, () => {
+      const view = rowRef.current;
+      const { file: zoneFile, group: zoneGroup, item: zoneItem } = zoneData.current;
+      return view
+        ? { kind: "row", group: zoneGroup, file: zoneFile, item: zoneItem, view }
+        : null;
+    });
+  }, [drag?.register, zoneKey, draggable, file, item]);
+
+  if (item.text !== prevPropText.current || item.note !== prevPropNote.current) {
+    const dirty =
+      normalizeTaskText(titleDraft) !== taskDisplayTitle(currentText.current) ||
+      normalizeNoteText(noteDraft) !== currentNote.current;
+    if (!dirty) {
+      prevPropText.current = item.text;
+      prevPropNote.current = item.note;
+      currentText.current = item.text;
+      currentNote.current = item.note;
+      setTitleDraftSync(taskDisplayTitle(item.text));
+      setNoteDraftSync(item.note);
+    }
+  }
+
+  useEffect(() => () => closeRowLatest.current?.(zoneKey), [zoneKey]);
+
+  const wasOpen = useRef(open);
+
+  useEffect(() => {
+    if (wasOpen.current && !open) {
+      flushDrafts();
+      titleInputRef.current?.blur();
+      noteInputRef.current?.blur();
+      closeToolPopover();
+      setEditingField(null);
+    }
+    wasOpen.current = open;
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const timer = setTimeout(() => {
+      if (rowRef.current) scroll?.reveal(rowRef.current);
+    }, 120);
+    const subscriptions = [
+      Keyboard.addListener("keyboardDidShow", () => {
+        if (rowRef.current) scroll?.reveal(rowRef.current);
+      }),
+      Keyboard.addListener("keyboardDidChangeFrame", () => {
+        if (rowRef.current) scroll?.reveal(rowRef.current);
+      }),
+    ];
+    return () => {
+      clearTimeout(timer);
+      for (const subscription of subscriptions) subscription.remove();
+    };
+  }, [open, scroll]);
+
+  useEffect(() => {
+    if (lifted && open) closeCard();
+  }, [lifted]);
+
+  // A tool popover can double the card's height; reveal the row again once it
+  // finishes expanding so the popover is not left below the fold.
+  useEffect(() => {
+    if (!open || !activeTool) return;
+    const timer = setTimeout(() => {
+      if (rowRef.current) scroll?.reveal(rowRef.current);
+    }, 120);
+    return () => clearTimeout(timer);
+  }, [activeTool, open, scroll]);
+
+  const openCard = () => {
+    if (editingMode === "external" || drag?.shouldIgnorePress()) return;
+    editing?.openRow(zoneKey, rowRef.current);
+  };
+
+  const activateRowTap = (doubleTap: boolean) => {
+    const action = paperRowTapAction(editingMode, doubleTap);
+    if (action === "open-card") openCard();
+    else if (action === "open-external-editor") onRequestEdit?.(item);
+  };
+
+  const closeCard = () => {
+    flushDrafts();
+    titleInputRef.current?.blur();
+    noteInputRef.current?.blur();
+    closeToolPopover();
+    setEditingField(null);
+    editing?.closeRow(zoneKey);
+  };
+
+  const detectDoubleTap = (event: DragPointEvent) => {
+    const point = eventPoint(event);
+    if (!point) return;
+    const result = trackTap(lastTapRef.current, { x: point.x, y: point.y, time: Date.now() });
+    lastTapRef.current = { last: result.last, completed: result.completed };
+    if (result.double) activateRowTap(true);
+  };
+
+  const resetTitleDraft = () => {
+    setTitleDraftSync(taskDisplayTitle(currentText.current));
+  };
+
+  const resetNoteDraft = () => {
+    setNoteDraftSync(currentNote.current);
+  };
+
+  const toggleDone = () => {
+    if (drag?.shouldIgnorePress()) return;
+    const text = flushDrafts();
+    todos.toggle(file, item.index, text);
+  };
+
+  const toggleWorkspaceLink = () => {
+    const text = flushDrafts();
+    if (boundWorkspaceId) {
+      todos.link(file, item.index, text, null);
+    } else if (currentWorkspace) {
+      todos.link(file, item.index, text, currentWorkspace);
+    }
+  };
+
+  const armRowDrag = (event: DragPointEvent) => {
+    if (!drag || !draggable || open || editingField) return;
+    const point = eventPoint(event);
+    if (point) drag.armDrag(zoneKey, point.x, point.y);
+  };
+
+  const collapsedMeta = reminder || boundWorkspaceId || sourceLabel;
+  const singleTapAction = paperRowTapAction(editingMode, false);
+  const collapsedTextContent = (
+    <>
+      <Text
+        selectable={false}
+        style={[
+          styles.paperTitlePreview,
+          {
+            color: item.done ? theme.colors.foregroundMuted : theme.colors.foreground,
+            textDecorationLine: item.done ? "line-through" : "none",
+          },
+        ]}
+      >
+        {displayText}
+      </Text>
+      {item.note ? (
+        <Text
+          selectable={false}
+          numberOfLines={2}
+          style={[styles.paperNotePreview, { color: theme.colors.foregroundMuted }]}
+        >
+          {item.note}
+        </Text>
+      ) : null}
+    </>
+  );
+
+  return (
+    <View
+      ref={rowRef}
+      collapsable={false}
+      style={[
+        !last && styles.divider,
+        { borderBottomColor: theme.colors.border },
+        lifted && styles.dragLifted,
+      ]}
+    >
+      {open ? (
+        <View style={[styles.paperCardOuter, compact && styles.paperCardOuterCompact]}>
+          <View
+            style={[
+              styles.paperCard,
+              { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+            ]}
+          >
+            <View style={[styles.paperBody, compact && styles.paperBodyCompact]}>
+              <Pressable
+                accessibilityRole="checkbox"
+                accessibilityState={{ checked: item.done }}
+                accessibilityLabel={`${item.done ? "Uncheck" : "Check off"} ${item.text}`}
+                hitSlop={8}
+                onPress={toggleDone}
+                style={styles.checkboxHit}
+              >
+                <View
+                  style={[
+                    styles.checkbox,
+                    {
+                      borderColor: item.done ? theme.colors.accent : theme.colors.border,
+                      backgroundColor: item.done ? theme.colors.accent : theme.colors.surface0,
+                    },
+                  ]}
+                >
+                  {item.done ? (
+                    <Icon name="Check" size={11} color={theme.colors.accentForeground} />
+                  ) : null}
+                </View>
+              </Pressable>
+              <View style={styles.paperContent}>
+                <TextInput
+                  ref={titleInputRef}
+                  value={titleDraft}
+                  onChangeText={setTitleDraftSync}
+                  onFocus={() => setEditingField("title")}
+                  onBlur={() => {
+                    commitTitle();
+                    setEditingField((current) => (current === "title" ? null : current));
+                  }}
+                  onSubmitEditing={() => {
+                    commitTitle();
+                    titleInputRef.current?.blur();
+                  }}
+                  onKeyPress={({ nativeEvent }) => {
+                    if (nativeEvent.key === "Escape") {
+                      resetTitleDraft();
+                      titleInputRef.current?.blur();
+                    }
+                  }}
+                  returnKeyType="done"
+                  accessibilityLabel={`Edit ${item.text}`}
+                  style={[
+                    styles.paperTitleInput,
+                    {
+                      color: item.done ? theme.colors.foregroundMuted : theme.colors.foreground,
+                      textDecorationLine: item.done ? "line-through" : "none",
+                    },
+                  ]}
+                />
+                <View style={styles.paperNoteFrame}>
+                  <Text
+                    aria-hidden
+                    selectable={false}
+                    style={[styles.paperNoteText, styles.paperNoteMirror]}
+                  >
+                    {noteMirrorText}
+                  </Text>
+                  <TextInput
+                    ref={noteInputRef}
+                    value={noteDraft}
+                    onChangeText={setNoteDraftSync}
+                    multiline
+                    onFocus={() => {
+                      setEditingField("note");
+                      if (rowRef.current) scroll?.reveal(rowRef.current);
+                    }}
+                    onBlur={() => {
+                      commitNote();
+                      setEditingField((current) => (current === "note" ? null : current));
+                    }}
+                    onKeyPress={({ nativeEvent }) => {
+                      if (nativeEvent.key === "Escape") {
+                        resetNoteDraft();
+                        noteInputRef.current?.blur();
+                      }
+                    }}
+                    placeholder="Add a note…"
+                    placeholderTextColor={theme.colors.foregroundMuted}
+                    accessibilityLabel={`Note for ${item.text}`}
+                    style={[
+                      styles.paperNoteText,
+                      styles.paperNoteInput,
+                      { color: theme.colors.foreground },
+                    ]}
+                  />
+                </View>
+                <View style={styles.paperFooter}>
+                  <View style={styles.paperActionRow}>
+                    <PaperIconButton
+                      theme={theme}
+                      icon="Bell"
+                      accessibilityLabel={`Set reminder for ${displayText}`}
+                      onPress={toggleReminderTool}
+                      active={activeTool === "reminder" || reminder !== null}
+                    />
+                    {boundWorkspaceId || currentWorkspace ? (
+                      <PaperIconButton
+                        theme={theme}
+                        icon="Link2"
+                        accessibilityLabel={
+                          boundWorkspaceId
+                            ? `Unlink workspace ${boundWorkspaceLabel}`
+                            : `Link workspace ${currentWorkspace?.label}`
+                        }
+                        onPress={toggleWorkspaceLink}
+                        active={boundWorkspaceId !== null}
+                      />
+                    ) : null}
+                    <PaperIconButton
+                      theme={theme}
+                      icon="Ellipsis"
+                      accessibilityLabel={`More actions for ${displayText}`}
+                      onPress={toggleMenuTool}
+                      active={activeTool === "menu"}
+                    />
+                  </View>
+                  <View style={styles.paperMetaArea}>
+                    {reminder ? (
+                      <PaperMetaChip
+                        theme={theme}
+                        icon="Bell"
+                        label={reminderLabel}
+                        color={reminderColor}
+                        accessibilityLabel={`Change reminder ${reminderLabel}`}
+                        onPress={toggleReminderTool}
+                      />
+                    ) : null}
+                    {boundWorkspaceId && boundWorkspaceLabel ? (
+                      <PaperMetaChip
+                        theme={theme}
+                        icon={boundWorkspaceArchived ? "Archive" : "Link2"}
+                        label={boundWorkspaceLabel}
+                        color={
+                          boundWorkspaceArchived ? theme.colors.foregroundMuted : theme.colors.accent
+                        }
+                        accessibilityLabel={
+                          canOpenBoundWorkspace
+                            ? `Open workspace ${boundWorkspaceLabel}`
+                            : `Workspace ${boundWorkspaceLabel}`
+                        }
+                        onPress={
+                          canOpenBoundWorkspace
+                            ? () => {
+                                flushDrafts();
+                                onOpenWorkspace!(boundWorkspaceId);
+                              }
+                            : undefined
+                        }
+                      />
+                    ) : null}
+                  </View>
+                </View>
+              </View>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={`Close details of ${item.text}`}
+                hitSlop={7}
+                onPress={closeCard}
+                style={({ pressed }) => [
+                  styles.paperCloseButton,
+                  pressed && { backgroundColor: theme.colors.surface2 },
+                ]}
+              >
+                <Icon name="ChevronUp" size={14} color={theme.colors.foregroundMuted} />
+              </Pressable>
+            </View>
+          </View>
+        </View>
+      ) : (
+        <View
+          style={[styles.paperCollapsedRow, compact && styles.paperCollapsedRowCompact]}
+          onStartShouldSetResponderCapture={(event) => {
+            armRowDrag(event);
+            return false;
+          }}
+          onPointerDown={armRowDrag}
+          onTouchStart={armRowDrag}
+        >
+          <Pressable
+            accessibilityRole="checkbox"
+            accessibilityState={{ checked: item.done }}
+            accessibilityLabel={`${item.done ? "Uncheck" : "Check off"} ${item.text}`}
+            hitSlop={8}
+            onPress={toggleDone}
+            style={styles.checkboxHit}
+          >
+            <View
+              style={[
+                styles.checkbox,
+                {
+                  borderColor: item.done ? theme.colors.accent : theme.colors.border,
+                  backgroundColor: item.done ? theme.colors.accent : theme.colors.surface0,
+                },
+              ]}
+            >
+              {item.done ? (
+                <Icon name="Check" size={11} color={theme.colors.accentForeground} />
+              ) : null}
+            </View>
+          </Pressable>
+          <View
+            style={styles.paperCollapsedContent}
+            onTouchEnd={detectDoubleTap}
+            onPointerUp={detectDoubleTap}
+          >
+            {singleTapAction === "open-card" ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityState={{ expanded: open }}
+                accessibilityLabel={`Open ${item.text}`}
+                hitSlop={4}
+                onPress={() => activateRowTap(false)}
+                style={({ pressed }) => [
+                  styles.paperCollapsedTextPress,
+                  pressed && { opacity: 0.72 },
+                ]}
+              >
+                {collapsedTextContent}
+              </Pressable>
+            ) : (
+              <View style={styles.paperCollapsedTextPress}>{collapsedTextContent}</View>
+            )}
+            {collapsedMeta ? (
+              <View style={styles.paperCollapsedMeta}>
+                {sourceLabel ? (
+                  <PaperMetaChip
+                    theme={theme}
+                    icon={file.projectId ? "FolderGit2" : "Inbox"}
+                    label={sourceLabel}
+                    color={theme.colors.foregroundMuted}
+                    accessibilityLabel={`List ${sourceLabel}`}
+                  />
+                ) : null}
+                {reminder ? (
+                  <PaperMetaChip
+                    theme={theme}
+                    icon="Bell"
+                    label={reminderLabel}
+                    color={reminderColor}
+                    accessibilityLabel={
+                      editingMode === "inline"
+                        ? `Change reminder ${reminderLabel}`
+                        : `Reminder ${reminderLabel}`
+                    }
+                    onPress={editingMode === "inline" ? openReminderTool : undefined}
+                  />
+                ) : null}
+                {boundWorkspaceId && boundWorkspaceLabel ? (
+                  <PaperMetaChip
+                    theme={theme}
+                    icon={boundWorkspaceArchived ? "Archive" : "Link2"}
+                    label={boundWorkspaceLabel}
+                    color={boundWorkspaceArchived ? theme.colors.foregroundMuted : theme.colors.accent}
+                    accessibilityLabel={
+                      canOpenBoundWorkspace
+                        ? `Open workspace ${boundWorkspaceLabel}`
+                        : `Workspace ${boundWorkspaceLabel}`
+                    }
+                    onPress={
+                      canOpenBoundWorkspace
+                        ? () => {
+                            flushDrafts();
+                            onOpenWorkspace!(boundWorkspaceId);
+                          }
+                        : undefined
+                    }
+                  />
+                ) : null}
+              </View>
+            ) : null}
+          </View>
+        </View>
+      )}
+    </View>
+  );
+}
+
+function PaperTodoRows({
+  items,
+  file,
+  group,
+  theme,
+  todos,
+  last,
+  currentWorkspace,
+  onOpenWorkspace,
+  compact = false,
+  draggable = true,
+  editingMode = "inline",
+  onRequestEdit,
+}: {
+  items: TodoItem[];
+  file: TodoFile;
+  group: DragGroup;
+  theme: TodoTheme;
+  todos: TodoActions;
+  last: boolean;
+  currentWorkspace?: WorkspaceBinding;
+  onOpenWorkspace?: (workspaceId: string) => void;
+  compact?: boolean;
+  draggable?: boolean;
+  editingMode?: PaperRowEditingMode;
+  onRequestEdit?: (item: TodoItem) => void;
+}) {
+  return items.map((item, idx) => (
+    <PaperTodoRow
+      key={item.index}
+      item={item}
+      last={last && idx === items.length - 1}
+      theme={theme}
+      file={file}
+      group={group}
+      todos={todos}
+      currentWorkspace={currentWorkspace}
+      onOpenWorkspace={onOpenWorkspace}
+      compact={compact}
+      draggable={draggable}
+      editingMode={editingMode}
+      onRequestEdit={onRequestEdit}
+    />
+  ));
+}
+
+/** Project/inbox identity header for multi-list surfaces like the TODO screen. */
+function TodoFileHeader({
+  file,
+  theme,
+  openCount,
+  onOpenWorkspace,
+}: {
+  file: TodoFile;
+  theme: TodoTheme;
+  openCount: number;
+  onOpenWorkspace?: (workspaceId: string) => void;
+}) {
+  const isInbox = file.projectId === null;
+  return (
+    <View style={styles.sectionHeader}>
+      <View
+        style={[
+          styles.sectionIcon,
+          { backgroundColor: isInbox ? theme.colors.accent : theme.colors.surface2 },
+        ]}
+      >
+        <Icon
+          name={isInbox ? "Inbox" : "FolderGit2"}
+          size={14}
+          color={isInbox ? theme.colors.accentForeground : theme.colors.foreground}
+        />
+      </View>
+      <View style={styles.sectionTitleBlock}>
+        <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]} numberOfLines={1}>
+          {file.label}
+        </Text>
+        <Text
+          style={[styles.sectionPath, { color: theme.colors.foregroundMuted }]}
+          numberOfLines={1}
+          ellipsizeMode="middle"
+        >
+          {isInbox ? "~/TODO.md" : file.path}
+        </Text>
+      </View>
+      {openCount > 0 ? (
+        <CountBadge theme={theme} count={openCount} foreground />
+      ) : (
+        <Icon name="CheckCircle2" size={15} color={theme.colors.statusSuccess} />
+      )}
+      {file.workspaceId && onOpenWorkspace ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`Open ${file.label}`}
+          hitSlop={6}
+          onPress={() => onOpenWorkspace(file.workspaceId!)}
+          style={[styles.openWorkspaceButton, { borderColor: theme.colors.border }]}
+        >
+          <Icon name="ArrowUpRight" size={13} color={theme.colors.foregroundMuted} />
+        </Pressable>
+      ) : null}
+    </View>
+  );
+}
+
+function PaperTodoSection({
+  file,
+  theme,
+  todos,
+  currentWorkspace,
+  onOpenWorkspace,
+  compact = false,
+  header = "compact",
+}: {
+  file: TodoFile;
+  theme: TodoTheme;
+  todos: TodoActions;
+  currentWorkspace?: WorkspaceBinding;
+  onOpenWorkspace?: (workspaceId: string) => void;
+  compact?: boolean;
+  header?: "compact" | "file";
+}) {
+  const [showDone, setShowDone] = useState(false);
+  const openItems = file.items.filter((item) => !item.done);
+  const doneItems = file.items.filter((item) => item.done);
+  const total = file.items.length;
+  const drag = useContext(TodoDragContext);
+  const registerZone = drag?.register;
+  const sectionRef = useRef<View>(null);
+  const zoneFile = useLatest(file);
+  const baseKey = `${file.projectId ?? "inbox"}|${file.path}`;
+
+  useLayoutEffect(() => {
+    if (!registerZone) return;
+    const endZone = (group: DragGroup) => () =>
+      sectionRef.current
+        ? { kind: "end" as const, group, file: zoneFile.current, item: null, view: sectionRef.current }
+        : null;
+    const offOpen = registerZone(`${baseKey}|end|open`, endZone("open"));
+    const offDone = registerZone(`${baseKey}|end|done`, endZone("done"));
+    return () => {
+      offOpen();
+      offDone();
+    };
+  }, [registerZone, baseKey]);
+
+  return (
+    <View ref={sectionRef} collapsable={false} style={styles.section}>
+      {header === "file" ? (
+        <TodoFileHeader
+          file={file}
+          theme={theme}
+          openCount={openItems.length}
+          onOpenWorkspace={onOpenWorkspace}
+        />
+      ) : (
+        <View style={styles.compactHeader}>
+          <View style={styles.spacedRow}>
+            <Text style={[styles.compactStatus, { color: theme.colors.foreground }]}>
+              {openItems.length === 0 && total > 0 ? "All done" : `${openItems.length} remaining`}
+            </Text>
+            {doneItems.length > 0 ? (
+              <Text style={[styles.compactDoneCount, { color: theme.colors.foregroundMuted }]}>
+                {doneItems.length}/{total} completed
+              </Text>
+            ) : null}
+          </View>
+          <ProgressBar theme={theme} done={doneItems.length} total={total} />
+        </View>
+      )}
+
+      {file.error ? (
+        <EmptyCard theme={theme} text={file.error} danger />
+      ) : total === 0 ? (
+        <EmptyCard theme={theme} text="No tasks yet — add one above." />
+      ) : (
+        <Card theme={theme} style={{ backgroundColor: theme.colors.surface0 }}>
+          <PaperTodoRows
+            items={openItems}
+            file={file}
+            group="open"
+            theme={theme}
+            todos={todos}
+            last={doneItems.length === 0}
+            currentWorkspace={currentWorkspace}
+            onOpenWorkspace={onOpenWorkspace}
+            compact={compact}
+          />
+          {doneItems.length > 0 ? (
+            <View>
+              <View
+                style={[
+                  styles.spacedRow,
+                  styles.completedBar,
+                  showDone && styles.divider,
+                  {
+                    backgroundColor: theme.colors.surface0,
+                    borderBottomColor: theme.colors.border,
+                  },
+                ]}
+              >
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={showDone ? "Hide completed tasks" : "Show completed tasks"}
+                  onPress={() => setShowDone((prev) => !prev)}
+                  style={styles.completedToggle}
+                >
+                  <Icon
+                    name={showDone ? "ChevronDown" : "ChevronRight"}
+                    size={13}
+                    color={theme.colors.foregroundMuted}
+                  />
+                  <Text style={[styles.completedText, { color: theme.colors.foregroundMuted }]}>
+                    Completed · {doneItems.length}
+                  </Text>
+                </Pressable>
+              </View>
+              {showDone ? (
+                <PaperTodoRows
+                  items={doneItems}
+                  file={file}
+                  group="done"
+                  theme={theme}
+                  todos={todos}
+                  last
+                  currentWorkspace={currentWorkspace}
+                  onOpenWorkspace={onOpenWorkspace}
+                  compact={compact}
+                />
+              ) : null}
+            </View>
+          ) : null}
+        </Card>
+      )}
+    </View>
   );
 }
 
@@ -2993,7 +3239,7 @@ function KeyboardAvoidingSurface({
     >
       <KeyboardAvoidingView
         style={style}
-        behavior="padding"
+        behavior={Platform.OS === "ios" ? "padding" : "height"}
         keyboardVerticalOffset={verticalOffset}
       >
         {children}
@@ -3068,6 +3314,7 @@ export function TodoScreen({ theme, layout, navigation }: PluginScreenProps) {
 
   return (
     <TodoDragSurface theme={theme} todos={todos}>
+      <PaperEditingSurface theme={theme}>
       <TodoComposer
         theme={theme}
         compact={layout.compact}
@@ -3078,11 +3325,7 @@ export function TodoScreen({ theme, layout, navigation }: PluginScreenProps) {
         onAdd={todos.add}
         error={todos.error}
       />
-      <ScrollView
-        style={styles.fill}
-        contentContainerStyle={[styles.screenContent, { padding: gutter }]}
-        keyboardShouldPersistTaps="handled"
-      >
+      <TodoScrollView contentContainerStyle={[styles.screenContent, { padding: gutter }]}>
         <View style={styles.screenHeader}>
           <View style={[styles.spacedRow, styles.screenTopRow]}>
             <View
@@ -3160,12 +3403,14 @@ export function TodoScreen({ theme, layout, navigation }: PluginScreenProps) {
             )
           ) : visibleFiles.length > 0 ? (
             visibleFiles.map((file) => (
-              <TodoSection
+              <PaperTodoSection
                 key={file.projectId ?? "inbox"}
                 file={file}
                 theme={theme}
                 todos={todos}
                 onOpenWorkspace={openWorkspace}
+                compact={layout.compact}
+                header="file"
               />
             ))
           ) : (
@@ -3174,7 +3419,8 @@ export function TodoScreen({ theme, layout, navigation }: PluginScreenProps) {
         ) : todos.error ? null : (
           <Text style={{ color: theme.colors.foregroundMuted }}>Loading…</Text>
         )}
-      </ScrollView>
+      </TodoScrollView>
+      </PaperEditingSurface>
     </TodoDragSurface>
   );
 }
@@ -3204,6 +3450,7 @@ function resolveWorkspaceFile(
 
 function WorkspaceTodoPillPopover({
   theme,
+  layout,
   workspaceId,
   close,
   onOpenPanel,
@@ -3222,53 +3469,67 @@ function WorkspaceTodoPillPopover({
     ? { id: workspaceId, label: workspace?.name || file.label }
     : undefined;
 
+  const content = (
+    <>
+      {file && openItems.length > 0 ? (
+        <Card theme={theme}>
+          <PaperTodoRows
+            items={openItems}
+            file={file}
+            group="open"
+            theme={theme}
+            todos={todos}
+            last
+            currentWorkspace={currentWorkspace}
+            onOpenWorkspace={(id) => {
+              close();
+              onOpenPanel(id);
+            }}
+            compact={layout.compact}
+            draggable={false}
+            editingMode="external"
+            onRequestEdit={() => {
+              close();
+              onOpenPanel(workspaceId);
+            }}
+          />
+        </Card>
+      ) : null}
+
+      {todos.error ? (
+        <Text style={[styles.error, { color: theme.colors.statusDanger }]}>{todos.error}</Text>
+      ) : null}
+
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel="Open TODO tab"
+        onPress={() => {
+          close();
+          onOpenPanel(workspaceId);
+        }}
+        style={({ pressed }) => [
+          styles.popoverSidebarButton,
+          {
+            backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface1,
+            borderColor: theme.colors.border,
+          },
+        ]}
+      >
+        <Icon name="PanelRight" size={14} color={theme.colors.foregroundMuted} />
+        <Text style={[styles.popoverSidebarButtonText, { color: theme.colors.foreground }]}>
+          Open TODO tab
+        </Text>
+      </Pressable>
+    </>
+  );
+
+  // Pill rows are read-only, so there is no expanded editor to reveal here.
+  // In particular, compact hosts already provide a BottomSheetScrollView;
+  // nesting another vertical scroller makes the mobile sheet hard to scroll.
   return (
-    <ReminderPickerProvider theme={theme}>
-      <View style={styles.popover}>
-        {file && openItems.length > 0 ? (
-          <Card theme={theme}>
-            <TodoRows
-              items={openItems}
-              file={file}
-              group="open"
-              theme={theme}
-              todos={todos}
-              last
-              currentWorkspace={currentWorkspace}
-              onOpenWorkspace={(id) => {
-                close();
-                onOpenPanel(id);
-              }}
-            />
-          </Card>
-        ) : null}
-
-        {todos.error ? (
-          <Text style={[styles.error, { color: theme.colors.statusDanger }]}>{todos.error}</Text>
-        ) : null}
-
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="Open TODO tab"
-          onPress={() => {
-            close();
-            onOpenPanel(workspaceId);
-          }}
-          style={({ pressed }) => [
-            styles.popoverSidebarButton,
-            {
-              backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface1,
-              borderColor: theme.colors.border,
-            },
-          ]}
-        >
-          <Icon name="PanelRight" size={14} color={theme.colors.foregroundMuted} />
-          <Text style={[styles.popoverSidebarButtonText, { color: theme.colors.foreground }]}>
-            Open TODO tab
-          </Text>
-        </Pressable>
-      </View>
-    </ReminderPickerProvider>
+    <View style={styles.popover}>
+      {content}
+    </View>
   );
 }
 
@@ -3278,24 +3539,44 @@ export function contributeComposerPills(client: PluginClientContext) {
     string,
     { workspaceId: string; visible: boolean; label: string; reg: PluginButtonRegistration }
   >();
+  // Popovers may be duplicated by compact/overflow hosts, so this is a
+  // refcount rather than a boolean. While any instance is mounted, the pill
+  // must remain registered even when its open-task count reaches zero.
+  const openPopovers = new Map<string, number>();
   const lifetime = new AbortController();
   let stopped = false;
   let polling = false;
   let queuedForce = false;
+  let agentSubscription: { release(): Promise<void> } | null = null;
 
-  const PopoverContent = (props: PluginButtonContentProps) => (
-    <WorkspaceTodoPillPopover
-      {...props}
-      onOpenPanel={(workspaceId) =>
-        client.openPanel("todos", { workspaceId, location: "explorer" })
-      }
-    />
-  );
+  const PopoverContent = (props: PluginButtonContentProps) => {
+    const agentId = props.context === "agent" ? props.agentId : null;
+    useEffect(() => {
+      if (!agentId) return;
+      openPopovers.set(agentId, (openPopovers.get(agentId) ?? 0) + 1);
+      return () => {
+        const remaining = (openPopovers.get(agentId) ?? 0) - 1;
+        if (remaining > 0) openPopovers.set(agentId, remaining);
+        else openPopovers.delete(agentId);
+        const agent = agents.get(agentId);
+        if (agent) syncAgent(agent);
+      };
+    }, [agentId]);
+    return (
+      <WorkspaceTodoPillPopover
+        {...props}
+        onOpenPanel={(workspaceId) =>
+          client.openPanel("todos", { workspaceId, location: "explorer" })
+        }
+      />
+    );
+  };
 
   const forgetAgent = (agentId: string) => {
     pills.get(agentId)?.reg.remove();
     pills.delete(agentId);
     agents.delete(agentId);
+    openPopovers.delete(agentId);
   };
 
   const syncAgent = (agent: { id: string; workspaceId: string }) => {
@@ -3306,8 +3587,10 @@ export function contributeComposerPills(client: PluginClientContext) {
       activeWorkspaceEntry(agent.workspaceId),
     );
     const count = file ? openCount([file]) : 0;
-    const visible = count > 0;
-    const label = count > 0 ? `TODO · ${count}` : "TODO";
+    const { visible, label } = composerPillPresentation(
+      count,
+      (openPopovers.get(agent.id) ?? 0) > 0,
+    );
     const existing = pills.get(agent.id);
     if (existing && existing.workspaceId === agent.workspaceId) {
       if (existing.visible !== visible || existing.label !== label) {
@@ -3362,7 +3645,7 @@ export function contributeComposerPills(client: PluginClientContext) {
   const offWorkspaceDir = subscribeWorkspaceDir(syncAll);
 
   const poll = async (force = false) => {
-    if (stopped) return;
+    if (stopped || agents.size === 0) return;
     if (polling || activeMutations > 0) {
       // Keep the forced recheck pending instead of dropping it (e.g. a `/todo`
       // add that lands mid-poll or mid-mutation).
@@ -3402,9 +3685,14 @@ export function contributeComposerPills(client: PluginClientContext) {
   void client.paseo.agents
     .list({ subscribe: {}, signal: lifetime.signal })
     .then(({ subscription }) => {
-      if (stopped) return;
+      if (stopped) {
+        void subscription.release();
+        return;
+      }
+      agentSubscription = subscription;
       subscription.subscribe({
         snapshot: ({ entries }) => {
+          const hadAgents = agents.size > 0;
           const seen = new Set<string>();
           for (const { agent } of entries) {
             seen.add(agent.id);
@@ -3413,12 +3701,15 @@ export function contributeComposerPills(client: PluginClientContext) {
           for (const agentId of [...agents.keys()]) {
             if (!seen.has(agentId)) forgetAgent(agentId);
           }
+          if (!hadAgents && agents.size > 0) void poll(true);
         },
         update: (message) => {
           if (message.type !== "agent_update") return;
+          const hadAgents = agents.size > 0;
           const update = message.payload;
           if (update.kind === "remove") forgetAgent(update.agentId);
           else applyAgent(update.agent);
+          if (!hadAgents && agents.size > 0) void poll(true);
         },
       });
     })
@@ -3434,14 +3725,18 @@ export function contributeComposerPills(client: PluginClientContext) {
     offWorkspaceDir();
     releaseWorkspaceDir();
     lifetime.abort();
+    void agentSubscription?.release();
+    agentSubscription = null;
     for (const pill of pills.values()) pill.reg.remove();
     pills.clear();
     agents.clear();
+    openPopovers.clear();
   };
 }
 
 export function WorkspaceTodosPanel({
   theme,
+  layout,
   workspaceId,
   navigation,
 }: PluginWorkspacePanelProps) {
@@ -3465,31 +3760,29 @@ export function WorkspaceTodosPanel({
 
   return (
     <TodoDragSurface theme={theme} todos={todos}>
-      <TodoComposer
-        theme={theme}
-        compact
-        gutter={PANEL_GUTTER}
-        target={file}
-        onAdd={todos.add}
-        error={todos.error}
-      />
-      <ScrollView
-        style={styles.fill}
-        contentContainerStyle={styles.panelContent}
-        keyboardShouldPersistTaps="handled"
-      >
-        <TodoSection
-          key={file.path}
-          file={file}
+      <PaperEditingSurface theme={theme}>
+        <TodoComposer
           theme={theme}
-          todos={todos}
-          compactHeader
-          currentWorkspace={{ id: workspaceId, label: workspace?.name || file.label }}
-          onOpenWorkspace={
-            navigation ? (id) => navigation.openWorkspace({ workspaceId: id }) : undefined
-          }
+          compact
+          gutter={PANEL_GUTTER}
+          target={file}
+          onAdd={todos.add}
+          error={todos.error}
         />
-      </ScrollView>
+        <TodoScrollView contentContainerStyle={styles.panelContent}>
+          <PaperTodoSection
+            key={file.path}
+            file={file}
+            theme={theme}
+            todos={todos}
+            currentWorkspace={{ id: workspaceId, label: workspace?.name || file.label }}
+            onOpenWorkspace={
+              navigation ? (id) => navigation.openWorkspace({ workspaceId: id }) : undefined
+            }
+            compact={layout.compact}
+          />
+        </TodoScrollView>
+      </PaperEditingSurface>
     </TodoDragSurface>
   );
 }
@@ -3634,75 +3927,10 @@ const styles = StyleSheet.create({
   emptyText: {
     fontSize: 12.5,
   },
-  row: {
-    flexDirection: "row",
-    alignItems: "center",
-    paddingHorizontal: 12,
-    paddingVertical: 9,
-    gap: 10,
-    userSelect: "none",
-  },
-  rowMain: {
-    flex: 1,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-  },
-  rowTitle: {
-    flex: 1,
-    gap: 3,
-  },
-  rowTitlePress: {
-    alignSelf: "flex-start",
-  },
-  titleText: {
-    fontSize: 13.5,
-    lineHeight: 19,
-  },
-  itemNote: {
-    fontSize: 12,
-    lineHeight: 16,
-  },
-  itemWorkspaceLink: {
-    flexDirection: "row",
-    alignItems: "center",
-    alignSelf: "flex-start",
-    gap: 4,
-    maxWidth: "100%",
-  },
-  itemWorkspaceText: {
-    fontSize: 11.5,
-    lineHeight: 15,
-    fontWeight: "500",
-    flexShrink: 1,
-  },
-  itemMetaRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    flexWrap: "wrap",
-    gap: 8,
-  },
-  itemReminder: {
-    flexDirection: "row",
-    alignItems: "center",
-    alignSelf: "flex-start",
-    gap: 4,
-  },
   itemReminderText: {
     fontSize: 11.5,
     lineHeight: 15,
     fontWeight: "500",
-  },
-  itemSourceBadge: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 3,
-    maxWidth: 160,
-  },
-  itemSourceText: {
-    fontSize: 11,
-    lineHeight: 15,
-    flexShrink: 1,
   },
   scheduledGroupHeader: {
     flexDirection: "row",
@@ -3871,78 +4099,6 @@ const styles = StyleSheet.create({
     fontSize: 13,
     fontWeight: "600",
   },
-  chevronButton: {
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  rowExpand: {
-    overflow: "hidden",
-  },
-  rowPanel: {
-    // Aligns the note under the title text.
-    paddingLeft: 40,
-    paddingRight: 12,
-    paddingBottom: 10,
-    gap: 8,
-  },
-  noteInput: {
-    minHeight: 72,
-    borderRadius: 8,
-    borderWidth: StyleSheet.hairlineWidth,
-    paddingHorizontal: 10,
-    paddingTop: 8,
-    paddingBottom: 8,
-    fontSize: 12.5,
-    lineHeight: 17,
-    textAlignVertical: "top",
-  },
-  noteActions: {
-    gap: 8,
-  },
-  noteActionsLeft: {
-    flexDirection: "row",
-    alignItems: "center",
-    flexWrap: "wrap",
-    flex: 1,
-    minWidth: 0,
-    gap: 6,
-  },
-  noteReminderGroup: {
-    borderRadius: 6,
-    borderWidth: StyleSheet.hairlineWidth,
-  },
-  noteActionButton: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 4,
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    borderRadius: 6,
-  },
-  noteLinkGroup: {
-    flexDirection: "row",
-    alignItems: "center",
-    flexShrink: 1,
-    minWidth: 0,
-  },
-  noteLinkOpen: {
-    paddingRight: 4,
-    flexShrink: 1,
-  },
-  noteLinkLabel: {
-    flexShrink: 1,
-  },
-  noteUnlinkButton: {
-    paddingHorizontal: 5,
-    paddingVertical: 4,
-    borderRadius: 6,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  rowActionText: {
-    fontSize: 12,
-    fontWeight: "500",
-  },
   checkboxHit: {
     alignItems: "center",
     justifyContent: "center",
@@ -3984,10 +4140,191 @@ const styles = StyleSheet.create({
     fontSize: 13.5,
     lineHeight: 19,
   },
-  editInput: {
+  paperCollapsedRow: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+  },
+  paperCollapsedRowCompact: {
+    gap: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+  },
+  paperCollapsedContent: {
     flex: 1,
+    minWidth: 0,
+    paddingVertical: 1,
+  },
+  paperCollapsedTextPress: {
+    alignSelf: "flex-start",
+    maxWidth: "100%",
+    gap: 3,
+  },
+  paperTitlePreview: {
+    fontSize: 13.5,
+    lineHeight: 19,
+    fontWeight: "500",
+  },
+  paperNotePreview: {
+    fontSize: 12,
+    lineHeight: 16,
+  },
+  paperCollapsedMeta: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 5,
+    marginTop: 5,
+  },
+  paperMetaChip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    maxWidth: 150,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 999,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  paperMetaChipText: {
+    flexShrink: 1,
+    fontSize: 10.5,
+    fontWeight: "500",
+  },
+  paperCardOuter: {
+    paddingHorizontal: 7,
+    paddingVertical: 7,
+  },
+  paperCardOuterCompact: {
+    paddingHorizontal: 5,
+    paddingVertical: 5,
+  },
+  paperCard: {
+    borderRadius: 12,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  paperBody: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: 10,
+    paddingHorizontal: 12,
+    paddingTop: 12,
+    paddingBottom: 10,
+  },
+  paperBodyCompact: {
+    gap: 8,
+    paddingHorizontal: 10,
+    paddingTop: 10,
+    paddingBottom: 9,
+  },
+  paperContent: {
+    flex: 1,
+    minWidth: 0,
+  },
+  paperCloseButton: {
+    width: 26,
+    height: 26,
+    borderRadius: 8,
+    alignItems: "center",
+    justifyContent: "center",
+    marginTop: -1,
+  },
+  paperTitleInput: {
     padding: 0,
     margin: 0,
+    borderWidth: 0,
+    backgroundColor: "transparent",
+    fontSize: 14,
+    lineHeight: 20,
+    fontWeight: "600",
+    outlineWidth: 0,
+    outlineColor: "transparent",
+  },
+  paperNoteFrame: {
+    position: "relative",
+    minHeight: 42,
+    marginTop: 6,
+  },
+  paperNoteText: {
+    fontSize: 12.5,
+    lineHeight: 18,
+  },
+  paperNoteMirror: {
+    opacity: 0,
+  },
+  paperNoteInput: {
+    position: "absolute",
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    padding: 0,
+    margin: 0,
+    borderWidth: 0,
+    backgroundColor: "transparent",
+    textAlignVertical: "top",
+    outlineWidth: 0,
+    outlineColor: "transparent",
+  },
+  paperFooter: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    flexWrap: "wrap",
+    gap: 7,
+    marginTop: 9,
+  },
+  paperMetaArea: {
+    flex: 1,
+    flexShrink: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 5,
+    minWidth: 90,
+  },
+  paperActionRow: {
+    flexShrink: 0,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+  },
+  paperIconButton: {
+    width: 30,
+    height: 30,
+    borderRadius: 9,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  paperFloatPopover: {
+    position: "absolute",
+    borderRadius: 10,
+    borderWidth: StyleSheet.hairlineWidth,
+    // Raised above the rows; shadow is web-only, elevation covers Android.
+    shadowColor: "#000",
+    shadowOpacity: 0.18,
+    shadowRadius: 12,
+    shadowOffset: { width: 0, height: 4 },
+    elevation: 6,
+    zIndex: 10,
+  },
+  paperFloatPopoverContent: {
+    padding: 8,
+    gap: 8,
+  },
+  paperMenuButton: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 7,
+    paddingHorizontal: 9,
+    paddingVertical: 7,
+    borderRadius: 7,
+  },
+  paperMenuText: {
+    fontSize: 12,
+    fontWeight: "500",
   },
   completedBar: {
     paddingHorizontal: 12,
@@ -4070,6 +4407,10 @@ const styles = StyleSheet.create({
     flex: 1,
     fontSize: 13.5,
     paddingVertical: 2,
+    // The browser focus ring would sit right inside the composer box's border
+    // and read as a double frame; the accent border color already marks focus.
+    outlineWidth: 0,
+    outlineColor: "transparent",
   },
   composerReminderPill: {
     flexDirection: "row",

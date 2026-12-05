@@ -58,6 +58,21 @@ export function visibleTodoFiles(data: TodoListData): TodoFile[] {
   ];
 }
 
+/**
+ * Composer pills normally exist only while work is open. An already-open
+ * popover is the exception: hiding the pill there makes the host close the
+ * surface out from under the user when they complete the final task.
+ */
+export function composerPillPresentation(
+  count: number,
+  popoverOpen: boolean,
+): { visible: boolean; label: string } {
+  return {
+    visible: count > 0 || popoverOpen,
+    label: count > 0 ? `TODO · ${count}` : "TODO",
+  };
+}
+
 export function pathFor(data: TodoListData, projectId: string | null): string | undefined {
   return projectId === null
     ? data.inbox.canonicalPath
@@ -90,7 +105,9 @@ export function updateFile(
   return mapFiles(data, (file) => {
     if (file.canonicalPath !== path) return file;
     const items = updater(file.items);
-    if (items === file.items) return file;
+    const unchanged =
+      items.length === file.items.length && items.every((item, index) => item === file.items[index]);
+    if (unchanged) return file;
     return { ...file, items: items.map((item, index) => ({ ...item, index })) };
   });
 }
@@ -102,15 +119,24 @@ export function updateFile(
  */
 export function moveInData(
   data: TodoListData | undefined,
-  input: { projectId: string | null; index: number; toProjectId: string | null; toIndex: number },
+  input: {
+    projectId: string | null;
+    index: number;
+    /** Optional optimistic-side stale guard; RPC mutation inputs always carry it. */
+    text?: string;
+    toProjectId: string | null;
+    toIndex: number;
+  },
 ): TodoListData | undefined {
   if (!data) return data;
   const fromPath = pathFor(data, input.projectId);
   const toPath = pathFor(data, input.toProjectId);
+  const matchesSource = (item: TodoItem) =>
+    item.index === input.index && (input.text === undefined || item.text === input.text);
   if (!fromPath || !toPath) return data;
   if (fromPath === toPath) {
     return updateFile(data, input.projectId, (items) => {
-      const item = items.find((entry) => entry.index === input.index);
+      const item = items.find(matchesSource);
       if (!item) return items;
       const to = Math.min(input.toIndex, items.length);
       const at = to > input.index ? to - 1 : to;
@@ -121,7 +147,7 @@ export function moveInData(
     });
   }
   const source = [data.inbox, ...data.projects].find((file) => file.canonicalPath === fromPath);
-  const moved = source?.items.find((item) => item.index === input.index);
+  const moved = source?.items.find(matchesSource);
   if (!moved) return data;
   return mapFiles(data, (file) => {
     if (file.canonicalPath === fromPath) {
@@ -559,6 +585,45 @@ export function bucketScheduledTodos(
   return { overdue, today, upcoming };
 }
 
+/**
+ * Minimal vertical scroll offset that makes a target visible inside a
+ * container. Window coordinates are only compared within one measurement, so
+ * the current offset converts their delta into content coordinates. Tall
+ * targets align to the top; smaller targets scroll only the amount needed to
+ * reveal the clipped edge.
+ */
+export function scrollOffsetToReveal({
+  currentOffset,
+  containerTop,
+  containerHeight,
+  targetTop,
+  targetHeight,
+  topMargin = 8,
+  bottomMargin = 8,
+}: {
+  currentOffset: number;
+  containerTop: number;
+  containerHeight: number;
+  targetTop: number;
+  targetHeight: number;
+  topMargin?: number;
+  bottomMargin?: number;
+}): number {
+  if (containerHeight <= 0 || targetHeight < 0) return Math.max(0, currentOffset);
+  const visibleTop = containerTop + topMargin;
+  const visibleBottom = containerTop + containerHeight - bottomMargin;
+  const targetBottom = targetTop + targetHeight;
+  let adjustment = 0;
+  if (targetHeight + topMargin + bottomMargin >= containerHeight) {
+    adjustment = targetTop - visibleTop;
+  } else if (targetBottom > visibleBottom) {
+    adjustment = targetBottom - visibleBottom;
+  } else if (targetTop < visibleTop) {
+    adjustment = targetTop - visibleTop;
+  }
+  return Math.max(0, currentOffset + adjustment);
+}
+
 export const DRAG_HOLD_MS = 250;
 export const DRAG_SLOP_PX = 10;
 export const DRAG_SUPPRESS_PRESS_MS = 50;
@@ -725,6 +790,117 @@ export function createLongPressDrag(callbacks: {
   };
 }
 
+export const DOUBLE_TAP_WINDOW_MS = 350;
+export const DOUBLE_TAP_SLOP_PX = 24;
+// Pointer and touch event streams can both fire for one physical tap; events
+// arriving this close together at the same spot are the same tap, not two.
+export const TAP_DEDUPE_MS = 60;
+
+export type PaperRowEditingMode = "inline" | "external";
+export type PaperRowTapAction = "open-card" | "open-external-editor" | "none";
+
+/** Row activation differs by surface: inline surfaces open the paper card,
+ * while external-editing surfaces reserve the double tap for opening the full editor. */
+export function paperRowTapAction(
+  mode: PaperRowEditingMode,
+  doubleTap: boolean,
+): PaperRowTapAction {
+  if (mode === "external") return doubleTap ? "open-external-editor" : "none";
+  return "open-card";
+}
+
+export type TapStamp = { x: number; y: number; time: number };
+export type TapTracker = {
+  /** First tap awaiting a possible second tap. */
+  last: TapStamp | null;
+  /** Second tap that already fired the double-tap action. */
+  completed: TapStamp | null;
+};
+
+function sameTapEvent(a: TapStamp, b: TapStamp): boolean {
+  const dt = b.time - a.time;
+  return (
+    dt >= 0 &&
+    dt <= TAP_DEDUPE_MS &&
+    Math.abs(b.x - a.x) <= DOUBLE_TAP_SLOP_PX &&
+    Math.abs(b.y - a.y) <= DOUBLE_TAP_SLOP_PX
+  );
+}
+
+/**
+ * Double-tap detector state machine fed with every tap-ending event.
+ * Duplicate stream events within TAP_DEDUPE_MS fold into either the pending
+ * first tap or the completed second tap; without the latter check the
+ * duplicate copy of the second tap would start another double-tap sequence.
+ * A real second tap inside the window resets the pending tap so a triple tap
+ * cannot retrigger it.
+ */
+export function trackTap(
+  state: TapTracker | null,
+  next: TapStamp,
+): TapTracker & { double: boolean } {
+  const last = state?.last ?? null;
+  const completed = state?.completed ?? null;
+  if ((completed && sameTapEvent(completed, next)) || (last && sameTapEvent(last, next))) {
+    return { last, completed, double: false };
+  }
+  if (last) {
+    const dt = next.time - last.time;
+    const near =
+      Math.abs(next.x - last.x) <= DOUBLE_TAP_SLOP_PX &&
+      Math.abs(next.y - last.y) <= DOUBLE_TAP_SLOP_PX;
+    if (near && dt >= 0 && dt <= DOUBLE_TAP_WINDOW_MS) return { last: null, completed: next, double: true };
+  }
+  return { last: next, completed: null, double: false };
+}
+
+/** Clear an owned popover only when the requester still owns it. */
+export function clearOwnedPopover<T extends { owner: string }>(current: T | null, owner: string): T | null {
+  return current && current.owner !== owner ? current : null;
+}
+
+/**
+ * Dropdown-style floating popover placement in host-local coordinates. The
+ * popover opens just below the anchor (the press point) and flips above it
+ * when there is not enough room; both axes are then clamped so the popover
+ * stays inside the host with `pad` of clearance.
+ */
+export function floatingPopoverPosition({
+  anchor,
+  host,
+  size,
+  pad = 6,
+  gap = 4,
+}: {
+  anchor: { x: number; y: number };
+  host: { w: number; h: number };
+  size: { w: number; h: number };
+  pad?: number;
+  gap?: number;
+}): { x: number; y: number } {
+  const maxX = Math.max(host.w - size.w - pad, pad);
+  const maxY = Math.max(host.h - size.h - pad, pad);
+  const x = Math.min(Math.max(anchor.x - gap, pad), maxX);
+  let y = anchor.y + gap;
+  if (y + size.h > host.h - pad) y = anchor.y - size.h - gap;
+  y = Math.min(Math.max(y, pad), maxY);
+  return { x, y };
+}
+
+/** Window-coordinate hit test against a measured rect, with `pad` slack on every edge. */
+export function pointInsideRect(
+  point: { x: number; y: number },
+  rect: { x: number; y: number; w: number; h: number },
+  pad = 0,
+): boolean {
+  return (
+    point.x >= rect.x - pad &&
+    point.x <= rect.x + rect.w + pad &&
+    point.y >= rect.y - pad &&
+    point.y <= rect.y + rect.h + pad
+  );
+}
+
 export const HORIZONTAL_DRAG_SLOP_PX = 6;
 const WHEEL_LINE_HEIGHT_PX = 16;
 
@@ -748,6 +924,22 @@ export function wheelDeltaToHorizontalPx(
         ? Math.max(viewportWidth, 1)
         : 1;
   return event.deltaY * scale;
+}
+
+/**
+ * Whether a horizontal scroller can still consume a wheel delta in its
+ * direction. Translating a vertical wheel into horizontal scrolling must not
+ * swallow the event once the scroller is pinned at the edge the delta pushes
+ * toward — the gesture should fall through to vertical page scrolling there.
+ */
+export function canConsumeHorizontalWheelDelta(
+  position: { scrollLeft: number; scrollWidth: number; clientWidth: number },
+  deltaX: number,
+): boolean {
+  if (deltaX === 0) return false;
+  const maxScroll = Math.max(position.scrollWidth - position.clientWidth, 0);
+  if (maxScroll <= 1) return false;
+  return deltaX > 0 ? position.scrollLeft < maxScroll - 1 : position.scrollLeft > 1;
 }
 
 /**

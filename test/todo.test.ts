@@ -36,6 +36,7 @@ type FakeProject = { projectId: string; projectRootPath: string; projectDisplayN
 
 let projects: FakeProject[] = [];
 let listDelays: number[] = [];
+let projectListCalls = 0;
 let workspaceEntries: Array<{
   id: string;
   projectId: string;
@@ -51,6 +52,7 @@ const ctx = {
     workspaces: { list: async () => ({ entries: workspaceEntries }) },
     projects: {
       list: async () => {
+        projectListCalls += 1;
         const delay = listDelays.shift() ?? 0;
         if (delay) await new Promise((done) => setTimeout(done, delay));
         return { projects };
@@ -68,7 +70,10 @@ const {
   bucketScheduledTodos,
   buildCalendarMonth,
   calendarDayDiff,
+  canConsumeHorizontalWheelDelta,
   collectScheduledTodos,
+  clearOwnedPopover,
+  composerPillPresentation,
   computeDropTarget,
   createHorizontalDragScroll,
   createLongPressDrag,
@@ -79,6 +84,7 @@ const {
   eventPoint,
   formatCalendarMonthTitle,
   formatReminderLabel,
+  floatingPopoverPosition,
   formatReminderToken,
   formatTimeHHMM,
   HORIZONTAL_DRAG_SLOP_PX,
@@ -86,15 +92,20 @@ const {
   moveInData,
   normalizeReminderDueAt,
   parseReminder,
+  paperRowTapAction,
   parseTimeInput,
   pathFor,
+  pointInsideRect,
   reminderQuickPresets,
   reminderUrgency,
   replaceTaskTitle,
+  scrollOffsetToReveal,
   setTaskReminder,
   shiftCalendarMonth,
   stepReminderTime,
   stripReminder,
+  TAP_DEDUPE_MS,
+  trackTap,
   updateFile,
   visibleTodoFiles,
   wheelDeltaToHorizontalPx,
@@ -122,6 +133,21 @@ const fileFor = (projectId: string | null, ...doneFlags: boolean[]): TodoFile =>
     workspaceId: null,
     workspaceLabel: null,
   })),
+});
+
+describe("composerPillPresentation", () => {
+  test("hides an empty pill once its popover is closed", () => {
+    assert.deepEqual(composerPillPresentation(0, false), { visible: false, label: "TODO" });
+  });
+
+  test("keeps an empty pill visible while its popover is open", () => {
+    assert.deepEqual(composerPillPresentation(0, true), { visible: true, label: "TODO" });
+  });
+
+  test("shows the open count regardless of popover state", () => {
+    assert.deepEqual(composerPillPresentation(3, false), { visible: true, label: "TODO · 3" });
+    assert.deepEqual(composerPillPresentation(3, true), { visible: true, label: "TODO · 3" });
+  });
 });
 
 describe("visibleTodoFiles", () => {
@@ -170,6 +196,39 @@ describe("visibleTodoFiles", () => {
     assert.deepEqual(
       files.map((file) => file.projectId),
       [null],
+    );
+  });
+});
+
+describe("scrollOffsetToReveal", () => {
+  const base = {
+    currentOffset: 40,
+    containerTop: 100,
+    containerHeight: 300,
+    topMargin: 10,
+    bottomMargin: 12,
+  };
+
+  test("keeps the offset when the target is already fully visible", () => {
+    assert.equal(scrollOffsetToReveal({ ...base, targetTop: 150, targetHeight: 50 }), 40);
+  });
+
+  test("scrolls down only enough to reveal a clipped bottom edge", () => {
+    assert.equal(scrollOffsetToReveal({ ...base, targetTop: 350, targetHeight: 60 }), 62);
+  });
+
+  test("scrolls up only enough to reveal a clipped top edge", () => {
+    assert.equal(scrollOffsetToReveal({ ...base, targetTop: 90, targetHeight: 30 }), 20);
+  });
+
+  test("aligns a target taller than the viewport to the top", () => {
+    assert.equal(scrollOffsetToReveal({ ...base, targetTop: 150, targetHeight: 400 }), 80);
+  });
+
+  test("never scrolls before the start of the content", () => {
+    assert.equal(
+      scrollOffsetToReveal({ ...base, currentOffset: 10, targetTop: 0, targetHeight: 20 }),
+      0,
     );
   });
 });
@@ -427,6 +486,164 @@ describe("long-press drag gesture", () => {
       [[0, "t0"]],
     );
   });
+
+  test("updateFile preserves query identity when an optimistic updater changes nothing", () => {
+    const data: TodoListData = {
+      inbox: fileFor(null, false),
+      projects: [fileFor(P, false)],
+      homeProjectIds: [],
+    };
+    assert.equal(updateFile(data, P, (items) => items.map((item) => item)), data);
+    assert.equal(updateFile(data, P, (items) => items.filter(() => true)), data);
+  });
+
+  test("moveInData applies its optional stale-text guard before optimistic moves", () => {
+    const data: TodoListData = {
+      inbox: fileFor(null, false, false),
+      projects: [fileFor(P, false, true)],
+      homeProjectIds: [],
+    };
+
+    // Wrong text means the client cache no longer describes the row the user
+    // acted on; like the server, the optimistic move must refuse to touch it.
+    assert.equal(
+      moveInData(data, { projectId: null, index: 0, text: "changed on disk", toProjectId: null, toIndex: 2 }),
+      data,
+    );
+    assert.equal(
+      moveInData(data, { projectId: P, index: 1, text: "changed on disk", toProjectId: null, toIndex: 1 }),
+      data,
+    );
+
+    const reordered = moveInData(data, {
+      projectId: null,
+      index: 0,
+      text: "t0",
+      toProjectId: null,
+      toIndex: 2,
+    })!;
+    assert.deepEqual(
+      reordered.inbox.items.map((item) => item.text),
+      ["t1", "t0"],
+    );
+
+    const moved = moveInData(data, {
+      projectId: P,
+      index: 1,
+      text: "t1",
+      toProjectId: null,
+      toIndex: 1,
+    })!;
+    assert.deepEqual(
+      moved.inbox.items.map((item) => item.text),
+      ["t0", "t1", "t1"],
+    );
+  });
+});
+
+describe("paper row tap actions", () => {
+  test("inline-editing rows open the paper card on single or double tap", () => {
+    assert.equal(paperRowTapAction("inline", false), "open-card");
+    assert.equal(paperRowTapAction("inline", true), "open-card");
+  });
+
+  test("external-editing rows ignore a single tap and use a double tap to open the editor", () => {
+    assert.equal(paperRowTapAction("external", false), "none");
+    assert.equal(paperRowTapAction("external", true), "open-external-editor");
+  });
+});
+
+describe("double-tap detection", () => {
+  test("two taps inside the window and slop complete a double tap", () => {
+    const first = trackTap(null, { x: 100, y: 50, time: 1000 });
+    assert.equal(first.double, false);
+    assert.deepEqual(first.last, { x: 100, y: 50, time: 1000 });
+    const second = trackTap(first, { x: 104, y: 48, time: 1200 });
+    assert.equal(second.double, true);
+    assert.equal(second.last, null);
+  });
+
+  test("duplicate pointer and touch events for one physical tap never count as a double tap", () => {
+    const first = trackTap(null, { x: 100, y: 50, time: 1000 });
+    // The twin event stream repeats the same tap a few milliseconds later.
+    const dupe = trackTap(first, { x: 100, y: 50, time: 1000 + TAP_DEDUPE_MS - 10 });
+    assert.equal(dupe.double, false);
+    // A real second tap afterwards still completes the double tap.
+    const second = trackTap(dupe, { x: 102, y: 51, time: 1250 });
+    assert.equal(second.double, true);
+    // The duplicated touch/pointer copy of that second tap must not open again.
+    const secondDupe = trackTap(second, { x: 102, y: 51, time: 1260 });
+    assert.equal(secondDupe.double, false);
+    // Nor may that duplicate become the first half of another double tap.
+    const third = trackTap(secondDupe, { x: 102, y: 51, time: 1500 });
+    assert.equal(third.double, false);
+  });
+
+  test("taps outside the window or outside the slop are not double taps", () => {
+    const slow = trackTap(trackTap(null, { x: 0, y: 0, time: 0 }), { x: 0, y: 0, time: 400 });
+    assert.equal(slow.double, false);
+    const apart = trackTap(trackTap(null, { x: 0, y: 0, time: 0 }), { x: 40, y: 0, time: 100 });
+    assert.equal(apart.double, false);
+    const backwards = trackTap(trackTap(null, { x: 0, y: 0, time: 1000 }), { x: 0, y: 0, time: 900 });
+    assert.equal(backwards.double, false);
+    // After a completed double tap the detector resets, so the next tap starts fresh.
+    const first = trackTap(null, { x: 10, y: 10, time: 0 });
+    const second = trackTap(first, { x: 10, y: 10, time: 100 });
+    assert.equal(second.double, true);
+    const third = trackTap(second, { x: 10, y: 10, time: 200 });
+    assert.equal(third.double, false);
+  });
+});
+
+describe("owned popover cleanup", () => {
+  test("only the owning row can clear its floating popover", () => {
+    const current = { owner: "new-row" };
+    assert.equal(clearOwnedPopover(current, "old-row"), current);
+    assert.equal(clearOwnedPopover(current, "new-row"), null);
+    assert.equal(clearOwnedPopover(null, "old-row"), null);
+  });
+});
+
+describe("floatingPopoverPosition", () => {
+  const host = { w: 300, h: 500 };
+  const size = { w: 100, h: 200 };
+  test("opens below the anchor, clamped inside the host padding", () => {
+    assert.deepEqual(floatingPopoverPosition({ anchor: { x: 40, y: 100 }, host, size }), {
+      x: 36,
+      y: 104,
+    });
+    // Near the left edge the pad wins over the anchor offset.
+    assert.equal(floatingPopoverPosition({ anchor: { x: 2, y: 100 }, host, size }).x, 6);
+    // Near the right edge the popover is clamped back inside: 300 - 100 - 6 = 194.
+    assert.equal(floatingPopoverPosition({ anchor: { x: 299, y: 100 }, host, size }).x, 194);
+  });
+  test("flips above the anchor when the popover would overflow the bottom", () => {
+    // 310 + 4 + 200 > 500 - 6, so it flips: 310 - 200 - 4 = 106.
+    assert.equal(floatingPopoverPosition({ anchor: { x: 40, y: 310 }, host, size }).y, 106);
+    // No flip when it still fits below: 240 + 4 + 200 <= 500 - 6.
+    assert.equal(floatingPopoverPosition({ anchor: { x: 40, y: 240 }, host, size }).y, 244);
+  });
+  test("a popover taller than the host is pinned to the top padding", () => {
+    assert.equal(
+      floatingPopoverPosition({ anchor: { x: 40, y: 250 }, host, size: { w: 280, h: 600 } }).y,
+      6,
+    );
+  });
+});
+
+describe("pointInsideRect", () => {
+  const rect = { x: 10, y: 20, w: 100, h: 40 };
+  test("contains interior and edge points and rejects outside points", () => {
+    assert.equal(pointInsideRect({ x: 10, y: 20 }, rect), true);
+    assert.equal(pointInsideRect({ x: 110, y: 60 }, rect), true);
+    assert.equal(pointInsideRect({ x: 9, y: 20 }, rect), false);
+    assert.equal(pointInsideRect({ x: 60, y: 61 }, rect), false);
+  });
+  test("pad slack expands the accepted area on every edge", () => {
+    assert.equal(pointInsideRect({ x: 6, y: 60 }, rect, 4), true);
+    assert.equal(pointInsideRect({ x: 5, y: 60 }, rect, 4), false);
+    assert.equal(pointInsideRect({ x: 60, y: 64 }, rect, 4), true);
+  });
 });
 
 describe("horizontal mouse scroll", () => {
@@ -442,6 +659,22 @@ describe("horizontal mouse scroll", () => {
       wheelDeltaToHorizontalPx({ deltaX: 0, deltaY: 40, deltaMode: 0, ctrlKey: true }, 500),
       null,
     );
+  });
+
+  test("canConsumeHorizontalWheelDelta releases the wheel at the edge the delta pushes toward", () => {
+    const strip = { scrollLeft: 0, scrollWidth: 800, clientWidth: 300 };
+    // Room to the right: a downward wheel is consumed, an upward one falls through.
+    assert.equal(canConsumeHorizontalWheelDelta(strip, 40), true);
+    assert.equal(canConsumeHorizontalWheelDelta(strip, -40), false);
+    // Pinned at the right edge: downward wheels must fall through to page scrolling.
+    assert.equal(canConsumeHorizontalWheelDelta({ ...strip, scrollLeft: 500 }, 40), false);
+    assert.equal(canConsumeHorizontalWheelDelta({ ...strip, scrollLeft: 500 }, -40), true);
+    // Sub-pixel rest positions inside the 1px tolerance count as pinned.
+    assert.equal(canConsumeHorizontalWheelDelta({ ...strip, scrollLeft: 499.5 }, 40), false);
+    assert.equal(canConsumeHorizontalWheelDelta({ ...strip, scrollLeft: 0.5 }, -40), false);
+    // No overflow or no delta means nothing to consume either way.
+    assert.equal(canConsumeHorizontalWheelDelta({ scrollLeft: 0, scrollWidth: 300, clientWidth: 300 }, 40), false);
+    assert.equal(canConsumeHorizontalWheelDelta(strip, 0), false);
   });
 
   test("ignores non-overflowing scrollers and non-primary buttons without swallowing clicks", () => {
@@ -543,6 +776,7 @@ beforeEach(() => {
   mkdirSync(ROOT);
   projects = [{ projectId: P, projectRootPath: ROOT, projectDisplayName: "P1" }];
   listDelays = [];
+  projectListCalls = 0;
   workspaceEntries = [];
 });
 
@@ -834,6 +1068,18 @@ describe("atomic write", () => {
     rmSync(real);
   });
 
+  test("a cyclic symlink is rejected instead of being replaced", async () => {
+    const loop = join(SANDBOX, "cyclic-todo.md");
+    rmSync(loop, { force: true });
+    symlinkSync(loop, loop);
+    await assert.rejects(
+      server.writeText(loop, "- [ ] first\n"),
+      (error: unknown) => (error as { code?: string }).code === "ELOOP",
+    );
+    assert.equal(lstatSync(loop).isSymbolicLink(), true);
+    rmSync(loop);
+  });
+
   test("permission bits survive umask", async () => {
     writeFileSync(FILE, "- [ ] a\n");
     chmodSync(FILE, 0o664);
@@ -950,6 +1196,14 @@ describe("move between files", () => {
     assert.equal(read2(), "- [ ] z\n- [ ] a\n  note\n- [ ] y\n");
   });
 
+  test("resolving both move endpoints uses one project lookup", async () => {
+    twoProjects();
+    writeFileSync(FILE, "- [ ] a\n");
+    writeFileSync(FILE2, "- [ ] z\n");
+    await move(0, "a", 0, P, "p2");
+    assert.equal(projectListCalls, 1);
+  });
+
   test("creates the destination TODO.md when missing", async () => {
     twoProjects();
     writeFileSync(FILE, "- [ ] a\n- [ ] b\n");
@@ -1038,6 +1292,18 @@ describe("list", () => {
     assert.deepEqual(list.inbox.items, []);
     assert.equal(list.inbox.error, undefined);
   });
+
+  test("a cyclic TODO.md symlink errors only that file", async () => {
+    symlinkSync(FILE, FILE);
+    writeFileSync(join(HOME, "TODO.md"), "- [ ] inbox\n");
+    const list = await server.listTodosHandler({}, ctx);
+    assert.equal(list.projects.length, 1);
+    assert.deepEqual(list.projects[0].items, []);
+    assert.ok(list.projects[0].error);
+    assert.equal(list.inbox.items.length, 1);
+    assert.equal(list.inbox.error, undefined);
+    rmSync(join(HOME, "TODO.md"), { force: true });
+  });
 });
 
 describe("canonical file identity", () => {
@@ -1121,6 +1387,31 @@ describe("canonical file identity", () => {
     assert.equal(data.projects[0].canonicalPath, join(realpathSync(ROOT), "TODO.md"));
     assert.equal(data.projects[0].canonicalPath, data.projects[1].canonicalPath);
   });
+
+  test("a dangling TODO.md symlink shares canonical identity with its missing target", async () => {
+    const parent = mkdtempSync(join(SANDBOX, "dangling-identity-"));
+    const targetRoot = join(parent, "target");
+    const aliasRoot = join(parent, "alias");
+    mkdirSync(targetRoot);
+    mkdirSync(aliasRoot);
+    const targetFile = join(targetRoot, "TODO.md");
+    const aliasFile = join(aliasRoot, "TODO.md");
+    symlinkSync(targetFile, aliasFile);
+    projects.push(
+      { projectId: "target", projectRootPath: targetRoot, projectDisplayName: "Target" },
+      { projectId: "dangling-alias", projectRootPath: aliasRoot, projectDisplayName: "Dangling alias" },
+    );
+
+    const data = await server.listTodosHandler({}, ctx);
+    const target = data.projects.find((file) => file.projectId === "target")!;
+    const aliased = data.projects.find((file) => file.projectId === "dangling-alias")!;
+    assert.equal(target.canonicalPath, join(realpathSync(targetRoot), "TODO.md"));
+    assert.equal(aliased.canonicalPath, target.canonicalPath);
+
+    await add("through the canonical target", "target");
+    assert.equal(readFileSync(targetFile, "utf8"), "- [ ] through the canonical target\n");
+    assert.equal(lstatSync(aliasFile).isSymbolicLink(), true);
+  });
 });
 
 describe("path resolution", () => {
@@ -1139,6 +1430,8 @@ describe("path resolution", () => {
       { projectId: "paseo", projectRootPath: join(HOME, ".paseo"), projectDisplayName: "Paseo" },
       { projectId: "empty", projectRootPath: "", projectDisplayName: "Empty" },
     ];
+    await assert.rejects(add("x", ""), /Project not found/);
+    assert.equal(existsSync(inboxFile), false);
     await add("h", "home");
     assert.equal(readFileSync(inboxFile, "utf8"), "- [ ] h\n");
     await assert.rejects(add("x", "paseo"), /Project not found/);
