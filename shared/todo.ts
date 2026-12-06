@@ -887,6 +887,27 @@ export function floatingPopoverPosition({
   return { x, y };
 }
 
+/**
+ * Where a composer-pill popover copy sits once the host has placed it.
+ *
+ * Paseo shares one pill's open state across every mounted copy of the same
+ * composer's pill track (getpaseo/paseo#11746): a hidden copy (a retained tab
+ * parked with `display:none`) opens its own popover too, and because its
+ * anchor measures 0×0 at the window origin, the host's position clamping pins
+ * that copy at the window's top-left corner. Before placement the host parks
+ * every copy far off-screen so it can measure the content. A copy anchored
+ * above the real pill — the composer lives near the bottom of the window —
+ * never lands within `corner` of both window edges.
+ */
+export function pillPopoverPlacement(
+  rect: { x: number; y: number },
+  { corner = 16, offscreen = -1000 }: { corner?: number; offscreen?: number } = {},
+): "offscreen" | "corner" | "anchored" {
+  if (rect.x <= offscreen || rect.y <= offscreen) return "offscreen";
+  if (rect.x <= corner && rect.y <= corner) return "corner";
+  return "anchored";
+}
+
 /** Window-coordinate hit test against a measured rect, with `pad` slack on every edge. */
 export function pointInsideRect(
   point: { x: number; y: number },

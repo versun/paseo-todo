@@ -72,6 +72,7 @@ import {
   paperRowTapAction,
   parseReminder,
   parseTimeInput,
+  pillPopoverPlacement,
   reminderQuickPresets,
   reminderUrgency,
   pointInsideRect,
@@ -3448,6 +3449,66 @@ function resolveWorkspaceFile(
   return data.projects.find((file) => file.workspaceId === workspaceId) ?? null;
 }
 
+// Sample until the host finishes placing the surface, but never long enough
+// to matter if measurements never settle (a copy that cannot be classified
+// stays visible rather than disappearing).
+const PILL_PLACEMENT_SAMPLE_MS = 40;
+const PILL_PLACEMENT_SAMPLE_LIMIT = 20;
+
+/**
+ * Suppresses the duplicate popover a hidden composer mount spawns at the
+ * window's top-left corner (getpaseo/paseo#11746). The host shares one pill's
+ * open state across every mounted copy of the composer track; the copy living
+ * in a hidden retained tab anchors at the window origin, so the host clamps
+ * its surface into the corner. Both copies render this same content, so the
+ * copy classifies itself by measuring its own window position once placed:
+ *
+ * - "measuring": children render at natural size but transparent, so the
+ *   host's placement pass still measures the real content box.
+ * - "corner": children unmount and the surface collapses to nothing — no
+ *   visible copy, nothing for accidental presses to hit.
+ * - "anchored": the genuine copy fades in.
+ *
+ * Compact layouts present bottom sheets instead of anchored surfaces, so the
+ * guard only runs on wide layouts; sheets are out of the host bug's scope.
+ */
+function usePillCornerGuard(enabled: boolean) {
+  const ref = useRef<View>(null);
+  const [placement, setPlacement] = useState<"measuring" | "corner" | "anchored">(
+    enabled ? "measuring" : "anchored",
+  );
+  useEffect(() => {
+    if (!enabled) return;
+    let cancelled = false;
+    let samples = 0;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const sample = async () => {
+      const view = ref.current;
+      const rect = view ? await measureWindow(view) : null;
+      if (cancelled) return;
+      if (rect) {
+        const kind = pillPopoverPlacement(rect);
+        if (kind !== "offscreen") {
+          setPlacement(kind === "corner" ? "corner" : "anchored");
+          return;
+        }
+      }
+      samples += 1;
+      if (samples >= PILL_PLACEMENT_SAMPLE_LIMIT) {
+        setPlacement("anchored");
+        return;
+      }
+      timer = setTimeout(() => void sample(), PILL_PLACEMENT_SAMPLE_MS);
+    };
+    void sample();
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [enabled]);
+  return { ref, hidden: placement !== "anchored", collapsed: placement === "corner" };
+}
+
 function WorkspaceTodoPillPopover({
   theme,
   layout,
@@ -3523,12 +3584,23 @@ function WorkspaceTodoPillPopover({
     </>
   );
 
+  const guard = usePillCornerGuard(!layout.compact);
+
   // Pill rows are read-only, so there is no expanded editor to reveal here.
   // In particular, compact hosts already provide a BottomSheetScrollView;
   // nesting another vertical scroller makes the mobile sheet hard to scroll.
   return (
-    <View style={styles.popover}>
-      {content}
+    <View
+      ref={guard.ref}
+      collapsable={false}
+      pointerEvents={guard.collapsed ? "none" : "auto"}
+      style={[
+        styles.popover,
+        guard.hidden && styles.popoverHidden,
+        guard.collapsed && styles.popoverCollapsed,
+      ]}
+    >
+      {guard.collapsed ? null : content}
     </View>
   );
 }
@@ -4441,6 +4513,18 @@ const styles = StyleSheet.create({
   },
   popover: {
     gap: 8,
+  },
+  popoverHidden: {
+    // Transparent while placement is being classified; layout is unaffected,
+    // so the host still measures the real content box.
+    opacity: 0,
+  },
+  popoverCollapsed: {
+    // A corner-pinned copy (the hidden-mount duplicate) collapses so neither
+    // it nor its surface chrome can be seen or pressed.
+    width: 0,
+    height: 0,
+    overflow: "hidden",
   },
   popoverSidebarButton: {
     flexDirection: "row",

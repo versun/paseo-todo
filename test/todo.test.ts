@@ -95,6 +95,7 @@ const {
   paperRowTapAction,
   parseTimeInput,
   pathFor,
+  pillPopoverPlacement,
   pointInsideRect,
   reminderQuickPresets,
   reminderUrgency,
@@ -628,6 +629,31 @@ describe("floatingPopoverPosition", () => {
       floatingPopoverPosition({ anchor: { x: 40, y: 250 }, host, size: { w: 280, h: 600 } }).y,
       6,
     );
+  });
+});
+
+describe("pillPopoverPlacement", () => {
+  test("a surface still parked off-screen for measurement is unplaced", () => {
+    assert.equal(pillPopoverPlacement({ x: -9999, y: -9999 }), "offscreen");
+    assert.equal(pillPopoverPlacement({ x: 300, y: -9999 }), "offscreen");
+    assert.equal(pillPopoverPlacement({ x: -9999, y: 300 }), "offscreen");
+  });
+  test("a copy clamped into the window's top-left corner is the hidden-mount duplicate", () => {
+    // The host clamps into the display area with 8px of edge padding.
+    assert.equal(pillPopoverPlacement({ x: 8, y: 8 }), "corner");
+    assert.equal(pillPopoverPlacement({ x: 0, y: 0 }), "corner");
+    assert.equal(pillPopoverPlacement({ x: 16, y: 16 }), "corner");
+  });
+  test("a popover anchored above the composer is genuine even when near the top", () => {
+    // x is wherever the pill sits — deep inside the window on every real layout.
+    assert.equal(pillPopoverPlacement({ x: 640, y: 8 }), "anchored");
+    assert.equal(pillPopoverPlacement({ x: 8, y: 640 }), "anchored");
+    assert.equal(pillPopoverPlacement({ x: 860, y: 710 }), "anchored");
+  });
+  test("thresholds are adjustable", () => {
+    assert.equal(pillPopoverPlacement({ x: 24, y: 24 }, { corner: 32 }), "corner");
+    assert.equal(pillPopoverPlacement({ x: -200, y: -200 }, { offscreen: -100 }), "offscreen");
+    assert.equal(pillPopoverPlacement({ x: -50, y: -50 }, { offscreen: -100 }), "corner");
   });
 });
 
