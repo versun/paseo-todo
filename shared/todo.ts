@@ -893,19 +893,82 @@ export function floatingPopoverPosition({
  * Paseo shares one pill's open state across every mounted copy of the same
  * composer's pill track (getpaseo/paseo#11746): a hidden copy (a retained tab
  * parked with `display:none`) opens its own popover too, and because its
- * anchor measures 0×0 at the window origin, the host's position clamping pins
- * that copy at the window's top-left corner. Before placement the host parks
- * every copy far off-screen so it can measure the content. A copy anchored
- * above the real pill — the composer lives near the bottom of the window —
- * never lands within `corner` of both window edges.
+ * anchor measures 0×0 at the window origin, the host flips `side="top"` to
+ * `"bottom"` with the composer's 12px offset and clamps x to its 8px edge
+ * padding. Measuring the plugin's inner content view adds the host's 1px
+ * border and (on Paseo <= 0.19.2) MenuPage + PluginPopoverContent padding
+ * (4px vertical + 12px all sides), landing around (21, 29) on 0.18.2–0.19.2
+ * and (9, 13) on newer raw-canvas builds.
+ *
+ * Before placement the host parks every copy far off-screen (-9999), and an
+ * unlaid-out first frame can report a 0×0 rect at the origin — both stay
+ * `"offscreen"` so the guard keeps polling instead of collapsing a real copy.
  */
 export function pillPopoverPlacement(
-  rect: { x: number; y: number },
-  { corner = 16, offscreen = -1000 }: { corner?: number; offscreen?: number } = {},
+  rect: { x: number; y: number; w: number; h: number },
+  { corner = 40, offscreen = -1000 }: { corner?: number; offscreen?: number } = {},
 ): "offscreen" | "corner" | "anchored" {
+  if (
+    !Number.isFinite(rect.x) ||
+    !Number.isFinite(rect.y) ||
+    !Number.isFinite(rect.w) ||
+    !Number.isFinite(rect.h) ||
+    rect.w <= 0 ||
+    rect.h <= 0
+  ) {
+    return "offscreen";
+  }
   if (rect.x <= offscreen || rect.y <= offscreen) return "offscreen";
   if (rect.x <= corner && rect.y <= corner) return "corner";
   return "anchored";
+}
+
+export interface PopoverDomNode {
+  tagName?: string;
+  parentElement?: PopoverDomNode | null;
+  children?: ArrayLike<PopoverDomNode>;
+  getAttribute?: (name: string) => string | null;
+}
+
+/**
+ * Given a DOM node inside a Paseo `AnchoredSurface` popover on web, returns
+ * the enclosing `MenuOverlay` container (which owns both the `FloatingSurface`
+ * chrome and its full-screen dismiss backdrop) when it matches Paseo's
+ * `[backdrop(role=button), holder > surface(data-menu-surface=true)]` shape,
+ * or falls back to the `FloatingSurface` node itself. Returns `null` outside a
+ * Paseo menu surface.
+ */
+export function findPopoverOverlayTarget(node: PopoverDomNode | null): PopoverDomNode | null {
+  let current: PopoverDomNode | null | undefined = node;
+  let surface: PopoverDomNode | null = null;
+  while (current) {
+    if (current.getAttribute?.("data-menu-surface") === "true") {
+      surface = current;
+      break;
+    }
+    current = current.parentElement;
+  }
+  if (!surface) return null;
+
+  const holder = surface.parentElement ?? null;
+  const overlay = holder?.parentElement ?? null;
+  const tag = overlay?.tagName?.toUpperCase();
+  if (
+    overlay &&
+    overlay.parentElement &&
+    tag !== "BODY" &&
+    tag !== "HTML" &&
+    overlay.children &&
+    overlay.children.length === 2
+  ) {
+    const first = overlay.children[0];
+    const second = overlay.children[1];
+    const sibling = first === holder ? second : second === holder ? first : null;
+    if (sibling && sibling.getAttribute?.("role") === "button") {
+      return overlay;
+    }
+  }
+  return surface;
 }
 
 /** Window-coordinate hit test against a measured rect, with `pad` slack on every edge. */

@@ -8,7 +8,7 @@ import type {
 } from "@getpaseo/plugin/client";
 import { usePaseo, useRpc, useWorkspace } from "@getpaseo/plugin/client";
 import { Icon, Modal, ScrollView, SidebarRow, TextInput } from "@getpaseo/plugin/client/ui";
-import { useHorizontalMouseScroll } from "./web";
+import { useHorizontalMouseScroll, useSuppressWebPopoverSurface } from "./web";
 import {
   useIsMutating,
   useMutation,
@@ -3454,19 +3454,21 @@ function resolveWorkspaceFile(
 // stays visible rather than disappearing).
 const PILL_PLACEMENT_SAMPLE_MS = 40;
 const PILL_PLACEMENT_SAMPLE_LIMIT = 20;
+const PILL_PLACEMENT_TIMEOUT_MS = PILL_PLACEMENT_SAMPLE_MS * PILL_PLACEMENT_SAMPLE_LIMIT;
 
 /**
  * Suppresses the duplicate popover a hidden composer mount spawns at the
  * window's top-left corner (getpaseo/paseo#11746). The host shares one pill's
  * open state across every mounted copy of the composer track; the copy living
- * in a hidden retained tab anchors at the window origin, so the host clamps
- * its surface into the corner. Both copies render this same content, so the
- * copy classifies itself by measuring its own window position once placed:
+ * in a hidden retained tab anchors at the window origin, so the host flips
+ * `side="top"` to `"bottom"` and places its surface into the top-left corner.
+ * Both copies render this same content, so each copy classifies itself by
+ * measuring its own window position once laid out and placed:
  *
- * - "measuring": children render at natural size but transparent, so the
- *   host's placement pass still measures the real content box.
- * - "corner": children unmount and the surface collapses to nothing — no
- *   visible copy, nothing for accidental presses to hit.
+ * - "measuring": children render at natural size but transparent and
+ *   non-interactive, so the host's placement pass still measures the real box.
+ * - "corner": children unmount, the content view collapses, and on web the
+ *   enclosing host `MenuOverlay` (surface chrome + duplicate backdrop) hides.
  * - "anchored": the genuine copy fades in.
  *
  * Compact layouts present bottom sheets instead of anchored surfaces, so the
@@ -3474,28 +3476,45 @@ const PILL_PLACEMENT_SAMPLE_LIMIT = 20;
  */
 function usePillCornerGuard(enabled: boolean) {
   const ref = useRef<View>(null);
+  const [prevEnabled, setPrevEnabled] = useState(enabled);
   const [placement, setPlacement] = useState<"measuring" | "corner" | "anchored">(
     enabled ? "measuring" : "anchored",
   );
+  if (prevEnabled !== enabled) {
+    setPrevEnabled(enabled);
+    setPlacement(enabled ? "measuring" : "anchored");
+  }
   useEffect(() => {
     if (!enabled) return;
     let cancelled = false;
+    let settled = false;
     let samples = 0;
     let timer: ReturnType<typeof setTimeout> | null = null;
+    let deadline: ReturnType<typeof setTimeout> | null = null;
+    const finish = (next: "corner" | "anchored") => {
+      if (cancelled || settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (deadline) clearTimeout(deadline);
+      setPlacement(next);
+    };
+    // Overall deadline ensures fail-open visibility even if `measureInWindow`
+    // never invokes its callback (e.g. detached native node).
+    deadline = setTimeout(() => finish("anchored"), PILL_PLACEMENT_TIMEOUT_MS);
     const sample = async () => {
       const view = ref.current;
       const rect = view ? await measureWindow(view) : null;
-      if (cancelled) return;
+      if (cancelled || settled) return;
       if (rect) {
         const kind = pillPopoverPlacement(rect);
         if (kind !== "offscreen") {
-          setPlacement(kind === "corner" ? "corner" : "anchored");
+          finish(kind === "corner" ? "corner" : "anchored");
           return;
         }
       }
       samples += 1;
       if (samples >= PILL_PLACEMENT_SAMPLE_LIMIT) {
-        setPlacement("anchored");
+        finish("anchored");
         return;
       }
       timer = setTimeout(() => void sample(), PILL_PLACEMENT_SAMPLE_MS);
@@ -3504,9 +3523,14 @@ function usePillCornerGuard(enabled: boolean) {
     return () => {
       cancelled = true;
       if (timer) clearTimeout(timer);
+      if (deadline) clearTimeout(deadline);
     };
   }, [enabled]);
-  return { ref, hidden: placement !== "anchored", collapsed: placement === "corner" };
+
+  const hidden = enabled && placement !== "anchored";
+  const collapsed = enabled && placement === "corner";
+  useSuppressWebPopoverSurface(ref, collapsed);
+  return { ref, hidden, collapsed };
 }
 
 function WorkspaceTodoPillPopover({
@@ -3593,7 +3617,7 @@ function WorkspaceTodoPillPopover({
     <View
       ref={guard.ref}
       collapsable={false}
-      pointerEvents={guard.collapsed ? "none" : "auto"}
+      pointerEvents={guard.hidden ? "none" : "auto"}
       style={[
         styles.popover,
         guard.hidden && styles.popoverHidden,
@@ -4520,8 +4544,9 @@ const styles = StyleSheet.create({
     opacity: 0,
   },
   popoverCollapsed: {
-    // A corner-pinned copy (the hidden-mount duplicate) collapses so neither
-    // it nor its surface chrome can be seen or pressed.
+    // Collapses the plugin's own content box when classified as the corner
+    // duplicate; on web, `useSuppressWebPopoverSurface` also hides the
+    // enclosing host `MenuOverlay` (chrome + duplicate backdrop).
     width: 0,
     height: 0,
     overflow: "hidden",

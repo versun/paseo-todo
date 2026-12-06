@@ -82,6 +82,7 @@ const {
   DRAG_SLOP_PX,
   DRAG_SUPPRESS_PRESS_MS,
   eventPoint,
+  findPopoverOverlayTarget,
   formatCalendarMonthTitle,
   formatReminderLabel,
   floatingPopoverPosition,
@@ -111,6 +112,7 @@ const {
   visibleTodoFiles,
   wheelDeltaToHorizontalPx,
 } = await import("../shared/todo");
+type PopoverDomNode = import("../shared/todo").PopoverDomNode;
 type TodoFile = import("../shared/todo").TodoFile;
 type TodoListData = import("../shared/todo").TodoListData;
 
@@ -633,27 +635,109 @@ describe("floatingPopoverPosition", () => {
 });
 
 describe("pillPopoverPlacement", () => {
+  const box = { w: 254, h: 120 };
   test("a surface still parked off-screen for measurement is unplaced", () => {
-    assert.equal(pillPopoverPlacement({ x: -9999, y: -9999 }), "offscreen");
-    assert.equal(pillPopoverPlacement({ x: 300, y: -9999 }), "offscreen");
-    assert.equal(pillPopoverPlacement({ x: -9999, y: 300 }), "offscreen");
+    assert.equal(pillPopoverPlacement({ x: -9999, y: -9999, ...box }), "offscreen");
+    assert.equal(pillPopoverPlacement({ x: 300, y: -9999, ...box }), "offscreen");
+    assert.equal(pillPopoverPlacement({ x: -9999, y: 300, ...box }), "offscreen");
   });
-  test("a copy clamped into the window's top-left corner is the hidden-mount duplicate", () => {
-    // The host clamps into the display area with 8px of edge padding.
-    assert.equal(pillPopoverPlacement({ x: 8, y: 8 }), "corner");
-    assert.equal(pillPopoverPlacement({ x: 0, y: 0 }), "corner");
-    assert.equal(pillPopoverPlacement({ x: 16, y: 16 }), "corner");
+  test("an unlaid-out 0×0 or non-finite rect stays unplaced instead of collapsing", () => {
+    assert.equal(pillPopoverPlacement({ x: 0, y: 0, w: 0, h: 0 }), "offscreen");
+    assert.equal(pillPopoverPlacement({ x: 8, y: 8, w: 0, h: 120 }), "offscreen");
+    assert.equal(pillPopoverPlacement({ x: 8, y: 8, w: 280, h: 0 }), "offscreen");
+    assert.equal(pillPopoverPlacement({ x: Number.NaN, y: 12, ...box }), "offscreen");
+    assert.equal(pillPopoverPlacement({ x: 12, y: Number.POSITIVE_INFINITY, ...box }), "offscreen");
+  });
+  test("a copy placed into the window's top-left corner is the hidden-mount duplicate", () => {
+    // Paseo <= 0.19.2: 8px clamp + 12px flipped offset + 1px border + 4px MenuPage + 12px content padding -> (21, 29).
+    assert.equal(pillPopoverPlacement({ x: 21, y: 29, ...box }), "corner");
+    // Newer raw-canvas builds: 8px clamp + 12px flipped offset + 1px border -> (9, 13).
+    assert.equal(pillPopoverPlacement({ x: 9, y: 13, ...box }), "corner");
+    assert.equal(pillPopoverPlacement({ x: 0, y: 0, ...box }), "corner");
+    assert.equal(pillPopoverPlacement({ x: 40, y: 40, ...box }), "corner");
   });
   test("a popover anchored above the composer is genuine even when near the top", () => {
     // x is wherever the pill sits — deep inside the window on every real layout.
-    assert.equal(pillPopoverPlacement({ x: 640, y: 8 }), "anchored");
-    assert.equal(pillPopoverPlacement({ x: 8, y: 640 }), "anchored");
-    assert.equal(pillPopoverPlacement({ x: 860, y: 710 }), "anchored");
+    assert.equal(pillPopoverPlacement({ x: 640, y: 21, ...box }), "anchored");
+    assert.equal(pillPopoverPlacement({ x: 21, y: 640, ...box }), "anchored");
+    assert.equal(pillPopoverPlacement({ x: 860, y: 710, ...box }), "anchored");
   });
   test("thresholds are adjustable", () => {
-    assert.equal(pillPopoverPlacement({ x: 24, y: 24 }, { corner: 32 }), "corner");
-    assert.equal(pillPopoverPlacement({ x: -200, y: -200 }, { offscreen: -100 }), "offscreen");
-    assert.equal(pillPopoverPlacement({ x: -50, y: -50 }, { offscreen: -100 }), "corner");
+    assert.equal(pillPopoverPlacement({ x: 48, y: 48, ...box }, { corner: 50 }), "corner");
+    assert.equal(pillPopoverPlacement({ x: 24, y: 24, ...box }, { corner: 16 }), "anchored");
+    assert.equal(pillPopoverPlacement({ x: -200, y: -200, ...box }, { offscreen: -100 }), "offscreen");
+    assert.equal(pillPopoverPlacement({ x: -50, y: -50, ...box }, { offscreen: -100 }), "corner");
+  });
+});
+
+describe("findPopoverOverlayTarget", () => {
+  const makeNode = (
+    tagName: string,
+    attrs: Record<string, string> = {},
+  ): PopoverDomNode & { children: PopoverDomNode[] } => ({
+    tagName,
+    parentElement: null,
+    children: [],
+    getAttribute: (name: string) => attrs[name] ?? null,
+  });
+  const attach = (
+    parent: PopoverDomNode & { children: PopoverDomNode[] },
+    child: PopoverDomNode,
+  ) => {
+    child.parentElement = parent;
+    parent.children.push(child);
+  };
+
+  test("returns the enclosing MenuOverlay container when Paseo's backdrop + holder shape matches", () => {
+    const portalRoot = makeNode("DIV");
+    const overlay = makeNode("DIV");
+    const backdrop = makeNode("DIV", { role: "button" });
+    const holder = makeNode("DIV");
+    const surface = makeNode("DIV", { "data-menu-surface": "true" });
+    const inner = makeNode("DIV");
+    attach(portalRoot, overlay);
+    attach(overlay, backdrop);
+    attach(overlay, holder);
+    attach(holder, surface);
+    attach(surface, inner);
+
+    assert.equal(findPopoverOverlayTarget(inner), overlay);
+  });
+
+  test("falls back to the FloatingSurface when there is no matching backdrop overlay", () => {
+    const wrapper = makeNode("DIV");
+    const holder = makeNode("DIV");
+    const surface = makeNode("DIV", { "data-menu-surface": "true" });
+    const inner = makeNode("DIV");
+    attach(wrapper, holder);
+    attach(holder, surface);
+    attach(surface, inner);
+
+    assert.equal(findPopoverOverlayTarget(inner), surface);
+  });
+
+  test("never targets BODY or HTML even if a surface sits directly under them", () => {
+    const html = makeNode("HTML");
+    const body = makeNode("BODY");
+    const backdrop = makeNode("DIV", { role: "button" });
+    const holder = makeNode("DIV");
+    const surface = makeNode("DIV", { "data-menu-surface": "true" });
+    const inner = makeNode("DIV");
+    attach(html, body);
+    attach(body, backdrop);
+    attach(body, holder);
+    attach(holder, surface);
+    attach(surface, inner);
+
+    assert.equal(findPopoverOverlayTarget(inner), surface);
+  });
+
+  test("returns null outside a Paseo menu surface", () => {
+    const root = makeNode("DIV");
+    const leaf = makeNode("DIV");
+    attach(root, leaf);
+    assert.equal(findPopoverOverlayTarget(leaf), null);
+    assert.equal(findPopoverOverlayTarget(null), null);
   });
 });
 

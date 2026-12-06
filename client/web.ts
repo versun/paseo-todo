@@ -1,8 +1,10 @@
-import { useEffect } from "react";
-import { Platform, type ScrollView as NativeScrollView } from "react-native";
+import { useEffect, useLayoutEffect } from "react";
+import { Platform, type ScrollView as NativeScrollView, type View } from "react-native";
 import {
   canConsumeHorizontalWheelDelta,
   createHorizontalDragScroll,
+  findPopoverOverlayTarget,
+  type PopoverDomNode,
   wheelDeltaToHorizontalPx,
 } from "../shared/todo";
 
@@ -123,4 +125,38 @@ export function useHorizontalMouseScroll(ref: { current: NativeScrollView | null
       scroller.removeEventListener("click", onClickCapture, true);
     };
   }, [ref]);
+}
+
+type DomStyleNode = PopoverDomNode & {
+  style?: {
+    display?: string;
+    pointerEvents?: string;
+  };
+};
+
+/**
+ * Hides the enclosing Paseo `MenuOverlay` (or `FloatingSurface` fallback) on
+ * web while `suppressed` is true, so a corner-pinned duplicate leaves neither
+ * its host chrome (`minWidth: 280` card/border/shadow) nor its duplicate
+ * full-screen dismiss backdrop behind. Restores prior inline styles on cleanup.
+ */
+export function useSuppressWebPopoverSurface(
+  ref: { current: View | null },
+  suppressed: boolean,
+) {
+  useLayoutEffect(() => {
+    if (!suppressed || Platform.OS !== "web") return;
+    const node = ref.current as unknown as PopoverDomNode | null;
+    const target = findPopoverOverlayTarget(node) as DomStyleNode | null;
+    if (!target?.style) return;
+    const { style } = target;
+    const prevDisplay = style.display ?? "";
+    const prevPointerEvents = style.pointerEvents ?? "";
+    style.display = "none";
+    style.pointerEvents = "none";
+    return () => {
+      style.display = prevDisplay;
+      style.pointerEvents = prevPointerEvents;
+    };
+  }, [ref, suppressed]);
 }
