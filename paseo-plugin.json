@@ -10,6 +10,6 @@
   "icon": "assets/icon.png",
   "media": ["assets/todo-screen.png", "assets/todo-tab.png", "assets/composer-pill.png"],
   "requirements": {
-    "paseo": ">=0.18.0"
+    "paseo": ">=0.20.0"
   }
 }

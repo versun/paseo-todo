@@ -1,6 +1,6 @@
 TODO manages task lists backed by plain Markdown `TODO.md` files on the daemon machine, with an Inbox in `~/TODO.md` and one list per project in `<project root>/TODO.md`. Because tasks live in standard Markdown files, both you and your coding agents can read and edit them directly.
 
-Requires Paseo 0.18.0 or later (reminders use the plugin notification API introduced in 0.18).
+Requires Paseo 0.20.0 or later (composer pills use the declarative pill API introduced in 0.20).
 
 ## Where tasks appear
 
@@ -13,7 +13,7 @@ Requires Paseo 0.18.0 or later (reminders use the plugin notification API introd
 ## Working with tasks
 
 - Click the circle to check a task off. In the TODO screen or Explorer tab, click the task text — or double-click the row — to open it as a paper card and edit the title and note in place; changes save automatically.
-- The card's left toolbar opens small floating dropdowns at the click position: the bell sets a reminder, the link toggles the workspace binding, and the menu deletes the task. Clicking blank space outside the card closes it (saving your edits); Esc cancels the field you are editing.
+- The card's left toolbar holds quick actions: the bell opens a floating reminder dropdown at the click position, the link toggles the workspace binding, and the trash button deletes the task (with a second click to confirm). Clicking blank space outside the card closes it (saving your edits); Esc cancels the field you are editing.
 - Linked tasks display a workspace chip for one-click navigation and are marked archived once the workspace is removed.
 - Long-press and drag any row to reorder it within a list or move it to another project while preserving its completion state and note.
 - Completed tasks collapse under each list, and views refresh automatically every few seconds.

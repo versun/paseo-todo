@@ -1,14 +1,21 @@
 import type {
-  PluginButtonContentProps,
-  PluginButtonRegistration,
   PluginClientContext,
+  PluginComposerPillItemProps,
+  PluginComposerPillPopoverProps,
   PluginScreenProps,
   PluginSidebarItemProps,
   PluginWorkspacePanelProps,
 } from "@getpaseo/plugin/client";
 import { usePaseo, useRpc, useWorkspace } from "@getpaseo/plugin/client";
-import { Icon, Modal, ScrollView, SidebarRow, TextInput } from "@getpaseo/plugin/client/ui";
-import { useHorizontalMouseScroll, useSuppressWebPopoverSurface } from "./web";
+import {
+  ComposerPill,
+  Icon,
+  Modal,
+  ScrollView,
+  SidebarRow,
+  TextInput,
+} from "@getpaseo/plugin/client/ui";
+import { useHorizontalMouseScroll } from "./web";
 import {
   useIsMutating,
   useMutation,
@@ -72,7 +79,6 @@ import {
   paperRowTapAction,
   parseReminder,
   parseTimeInput,
-  pillPopoverPlacement,
   reminderQuickPresets,
   reminderUrgency,
   pointInsideRect,
@@ -111,17 +117,13 @@ type FilterMode = "all" | "inbox" | "projects" | "reminders";
 type WorkspaceRef = { projectId: string; projectRootPath: string };
 type WorkspaceBinding = { id: string; label: string };
 
-const dataListeners = new Set<(data: TodoListData) => void>();
 let latestTodoData: TodoListData | undefined;
-let lastFetchAt = 0;
 let activeMutations = 0;
 // Bumped when a mutation starts so a fetch that began earlier cannot publish
 // pre-mutation data once the mutation settles.
 let mutationEpoch = 0;
-let recheckPills: (() => void) | null = null;
 
-// A failing listener (e.g. pill registration) must not fail the caller or
-// starve the listeners after it.
+// A failing listener must not fail the caller or starve the listeners after it.
 function notifyListeners<T>(listeners: ReadonlySet<(value: T) => void>, value: T, label: string) {
   for (const listener of listeners) {
     try {
@@ -132,13 +134,8 @@ function notifyListeners<T>(listeners: ReadonlySet<(value: T) => void>, value: T
   }
 }
 
-function publishTodoData(data: TodoListData) {
-  latestTodoData = data;
-  notifyListeners(dataListeners, data, "data");
-}
-
 export function refreshTodoPills() {
-  recheckPills?.();
+  void todoQueryClient?.invalidateQueries({ queryKey: LIST_KEY });
 }
 
 type PaseoApi = PluginClientContext["paseo"];
@@ -159,14 +156,6 @@ let workspaceDirStop: (() => void) | null = null;
 
 function notifyWorkspaceDir() {
   notifyListeners(workspaceDirListeners, undefined, "workspace");
-}
-
-/** The entry for a workspace that can still be opened; null while archiving or gone. */
-function activeWorkspaceEntry(id: string): WorkspaceRef | null {
-  const entry = workspaceDirEntries.get(id);
-  return entry && !entry.archivingAt
-    ? { projectId: entry.projectId, projectRootPath: entry.projectRootPath }
-    : null;
 }
 
 function boundWorkspaceStatus(id: string): BoundWorkspaceStatus {
@@ -281,9 +270,8 @@ function openCount(files: TodoFile[]) {
 }
 
 /**
- * The QueryClient of any mounted surface, captured so the pill-side poll can
- * write fresh data into the shared cache (otherwise an open surface would
- * show stale rows until its own tick after e.g. a `/todo` add).
+ * The QueryClient of any mounted surface, captured so `/todo` slash commands
+ * can invalidate the shared cache immediately across pills, sidebar, and panels.
  */
 let todoQueryClient: QueryClient | null = null;
 
@@ -347,11 +335,10 @@ function useTodoList() {
   return useQuery({
     queryKey: LIST_KEY,
     queryFn: async () => {
-      lastFetchAt = Date.now();
       const epoch = mutationEpoch;
       const data = await list({});
       if (activeMutations === 0 && epoch === mutationEpoch) {
-        publishTodoData(data);
+        latestTodoData = data;
         return data;
       }
       // A mutation began after this fetch started: its optimistic state is
@@ -360,6 +347,7 @@ function useTodoList() {
       return latestTodoData ?? data;
     },
     initialData: () => latestTodoData,
+    staleTime: POLL_MS - 200,
     refetchInterval: mutating ? false : POLL_MS,
   });
 }
@@ -379,7 +367,7 @@ function useTodoMutation<Input>(
       await queryClient.cancelQueries({ queryKey: LIST_KEY });
       queryClient.setQueryData<TodoListData>(LIST_KEY, (prev) => {
         const next = optimistic(prev, input);
-        if (next && next !== prev) publishTodoData(next);
+        if (next && next !== prev) latestTodoData = next;
         return next;
       });
     },
@@ -392,11 +380,6 @@ function useTodoMutation<Input>(
       activeMutations = Math.max(0, activeMutations - 1);
       if (queryClient.isMutating({ mutationKey: MUTATION_KEY }) !== 1) return;
       void queryClient.invalidateQueries({ queryKey: LIST_KEY });
-      // Invalidation only refetches when a mounted surface observes the list
-      // query; without one the pills would stay stale, so force the pill poll.
-      const observed =
-        (queryClient.getQueryCache().find({ queryKey: LIST_KEY })?.observers.length ?? 0) > 0;
-      if (!observed) recheckPills?.();
     },
   });
 }
@@ -1890,16 +1873,24 @@ function PaperIconButton({
   );
 }
 
-function PaperMenuContent({
+function PaperDeleteButton({
   theme,
   itemLabel,
+  disarm = false,
+  onArm,
   onDelete,
 }: {
   theme: TodoTheme;
   itemLabel: string;
+  disarm?: boolean;
+  onArm?: () => void;
   onDelete: () => void;
 }) {
   const [armed, setArmed] = useState(false);
+
+  useEffect(() => {
+    if (disarm) setArmed(false);
+  }, [disarm]);
 
   useEffect(() => {
     if (!armed) return;
@@ -1911,22 +1902,29 @@ function PaperMenuContent({
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={armed ? `Confirm delete ${itemLabel}` : `Delete ${itemLabel}`}
+      hitSlop={5}
       onPress={() => {
         if (!armed) {
+          onArm?.();
           setArmed(true);
           return;
         }
         onDelete();
       }}
       style={({ pressed }) => [
-        styles.paperMenuButton,
-        pressed && { backgroundColor: theme.colors.surface2 },
+        armed ? styles.paperDeleteConfirmButton : styles.paperIconButton,
+        {
+          backgroundColor: armed || pressed ? theme.colors.surface2 : theme.colors.surface0,
+        },
+        armed && { borderColor: theme.colors.statusDanger },
       ]}
     >
-      <Icon name="Trash2" size={13} color={theme.colors.statusDanger} />
-      <Text style={[styles.paperMenuText, { color: theme.colors.statusDanger }]}>
-        {armed ? "Confirm delete" : "Delete task"}
-      </Text>
+      <Icon name="Trash2" size={armed ? 14 : 15} color={theme.colors.statusDanger} />
+      {armed ? (
+        <Text style={[styles.paperDeleteConfirmText, { color: theme.colors.statusDanger }]}>
+          Confirm delete
+        </Text>
+      ) : null}
     </Pressable>
   );
 }
@@ -1960,7 +1958,7 @@ function PaperTodoRow({
   onRequestEdit?: (item: TodoItem) => void;
   sourceLabel?: string;
 }) {
-  const [activeTool, setActiveTool] = useState<"menu" | "reminder" | null>(null);
+  const [reminderOpen, setReminderOpen] = useState(false);
   const [editingField, setEditingField] = useState<"title" | "note" | null>(null);
   const [titleDraft, setTitleDraft] = useState(() => taskDisplayTitle(item.text));
   const [noteDraft, setNoteDraft] = useState(item.note);
@@ -2048,7 +2046,7 @@ function PaperTodoRow({
   };
 
   const closeToolPopover = () => {
-    setActiveTool(null);
+    setReminderOpen(false);
     showPopover(null, zoneKey);
   };
 
@@ -2058,6 +2056,7 @@ function PaperTodoRow({
   };
 
   const deleteTask = () => {
+    if (drag?.shouldIgnorePress()) return;
     const text = flushDrafts();
     todos.remove(file, item.index, text);
     closeToolPopover();
@@ -2066,7 +2065,7 @@ function PaperTodoRow({
 
   const presentReminderTool = (anchor: { x: number; y: number }) => {
     flushDrafts();
-    setActiveTool("reminder");
+    setReminderOpen(true);
     showPopover({
       owner: zoneKey,
       anchor,
@@ -2087,7 +2086,7 @@ function PaperTodoRow({
 
   const toggleReminderTool = (event: DragPointEvent) => {
     if (drag?.shouldIgnorePress()) return;
-    if (activeTool === "reminder") {
+    if (reminderOpen) {
       closeToolPopover();
       return;
     }
@@ -2101,23 +2100,6 @@ function PaperTodoRow({
     if (!anchor) return;
     editing?.openRow(zoneKey, rowRef.current);
     presentReminderTool(anchor);
-  };
-
-  const toggleMenuTool = (event: DragPointEvent) => {
-    if (drag?.shouldIgnorePress()) return;
-    if (activeTool === "menu") {
-      closeToolPopover();
-      return;
-    }
-    const anchor = eventPoint(event);
-    if (!anchor) return;
-    setActiveTool("menu");
-    showPopover({
-      owner: zoneKey,
-      anchor,
-      width: 170,
-      content: <PaperMenuContent theme={theme} itemLabel={item.text} onDelete={deleteTask} />,
-    });
   };
 
   useLayoutEffect(
@@ -2193,12 +2175,12 @@ function PaperTodoRow({
   // A tool popover can double the card's height; reveal the row again once it
   // finishes expanding so the popover is not left below the fold.
   useEffect(() => {
-    if (!open || !activeTool) return;
+    if (!open || !reminderOpen) return;
     const timer = setTimeout(() => {
       if (rowRef.current) scroll?.reveal(rowRef.current);
     }, 120);
     return () => clearTimeout(timer);
-  }, [activeTool, open, scroll]);
+  }, [reminderOpen, open, scroll]);
 
   const openCard = () => {
     if (editingMode === "external" || drag?.shouldIgnorePress()) return;
@@ -2400,7 +2382,7 @@ function PaperTodoRow({
                       icon="Bell"
                       accessibilityLabel={`Set reminder for ${displayText}`}
                       onPress={toggleReminderTool}
-                      active={activeTool === "reminder" || reminder !== null}
+                      active={reminderOpen || reminder !== null}
                     />
                     {boundWorkspaceId || currentWorkspace ? (
                       <PaperIconButton
@@ -2415,12 +2397,12 @@ function PaperTodoRow({
                         active={boundWorkspaceId !== null}
                       />
                     ) : null}
-                    <PaperIconButton
+                    <PaperDeleteButton
                       theme={theme}
-                      icon="Ellipsis"
-                      accessibilityLabel={`More actions for ${displayText}`}
-                      onPress={toggleMenuTool}
-                      active={activeTool === "menu"}
+                      itemLabel={displayText}
+                      disarm={reminderOpen}
+                      onArm={closeToolPopover}
+                      onDelete={deleteTask}
                     />
                   </View>
                   <View style={styles.paperMetaArea}>
@@ -3449,97 +3431,13 @@ function resolveWorkspaceFile(
   return data.projects.find((file) => file.workspaceId === workspaceId) ?? null;
 }
 
-// Sample until the host finishes placing the surface, but never long enough
-// to matter if measurements never settle (a copy that cannot be classified
-// stays visible rather than disappearing).
-const PILL_PLACEMENT_SAMPLE_MS = 40;
-const PILL_PLACEMENT_SAMPLE_LIMIT = 20;
-const PILL_PLACEMENT_TIMEOUT_MS = PILL_PLACEMENT_SAMPLE_MS * PILL_PLACEMENT_SAMPLE_LIMIT;
-
-/**
- * Suppresses the duplicate popover a hidden composer mount spawns at the
- * window's top-left corner (getpaseo/paseo#11746). The host shares one pill's
- * open state across every mounted copy of the composer track; the copy living
- * in a hidden retained tab anchors at the window origin, so the host flips
- * `side="top"` to `"bottom"` and places its surface into the top-left corner.
- * Both copies render this same content, so each copy classifies itself by
- * measuring its own window position once laid out and placed:
- *
- * - "measuring": children render at natural size but transparent and
- *   non-interactive, so the host's placement pass still measures the real box.
- * - "corner": children unmount, the content view collapses, and on web the
- *   enclosing host `MenuOverlay` (surface chrome + duplicate backdrop) hides.
- * - "anchored": the genuine copy fades in.
- *
- * Compact layouts present bottom sheets instead of anchored surfaces, so the
- * guard only runs on wide layouts; sheets are out of the host bug's scope.
- */
-function usePillCornerGuard(enabled: boolean) {
-  const ref = useRef<View>(null);
-  const [prevEnabled, setPrevEnabled] = useState(enabled);
-  const [placement, setPlacement] = useState<"measuring" | "corner" | "anchored">(
-    enabled ? "measuring" : "anchored",
-  );
-  if (prevEnabled !== enabled) {
-    setPrevEnabled(enabled);
-    setPlacement(enabled ? "measuring" : "anchored");
-  }
-  useEffect(() => {
-    if (!enabled) return;
-    let cancelled = false;
-    let settled = false;
-    let samples = 0;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    let deadline: ReturnType<typeof setTimeout> | null = null;
-    const finish = (next: "corner" | "anchored") => {
-      if (cancelled || settled) return;
-      settled = true;
-      if (timer) clearTimeout(timer);
-      if (deadline) clearTimeout(deadline);
-      setPlacement(next);
-    };
-    // Overall deadline ensures fail-open visibility even if `measureInWindow`
-    // never invokes its callback (e.g. detached native node).
-    deadline = setTimeout(() => finish("anchored"), PILL_PLACEMENT_TIMEOUT_MS);
-    const sample = async () => {
-      const view = ref.current;
-      const rect = view ? await measureWindow(view) : null;
-      if (cancelled || settled) return;
-      if (rect) {
-        const kind = pillPopoverPlacement(rect);
-        if (kind !== "offscreen") {
-          finish(kind === "corner" ? "corner" : "anchored");
-          return;
-        }
-      }
-      samples += 1;
-      if (samples >= PILL_PLACEMENT_SAMPLE_LIMIT) {
-        finish("anchored");
-        return;
-      }
-      timer = setTimeout(() => void sample(), PILL_PLACEMENT_SAMPLE_MS);
-    };
-    void sample();
-    return () => {
-      cancelled = true;
-      if (timer) clearTimeout(timer);
-      if (deadline) clearTimeout(deadline);
-    };
-  }, [enabled]);
-
-  const hidden = enabled && placement !== "anchored";
-  const collapsed = enabled && placement === "corner";
-  useSuppressWebPopoverSurface(ref, collapsed);
-  return { ref, hidden, collapsed };
-}
-
 function WorkspaceTodoPillPopover({
   theme,
   layout,
   workspaceId,
   close,
   onOpenPanel,
-}: PluginButtonContentProps & {
+}: PluginComposerPillPopoverProps & {
   onOpenPanel: (workspaceId: string) => void;
 }) {
   const todos = useTodos();
@@ -3554,31 +3452,37 @@ function WorkspaceTodoPillPopover({
     ? { id: workspaceId, label: workspace?.name || file.label }
     : undefined;
 
-  const content = (
-    <>
+  // Plugin popovers receive a raw bounded canvas (no host outer padding or
+  // scroll wrapper). ScrollView from @getpaseo/plugin/client/ui adapts to both
+  // desktop anchored surfaces and compact bottom sheets while keeping the
+  // footer button pinned.
+  return (
+    <View style={styles.popover}>
       {file && openItems.length > 0 ? (
-        <Card theme={theme}>
-          <PaperTodoRows
-            items={openItems}
-            file={file}
-            group="open"
-            theme={theme}
-            todos={todos}
-            last
-            currentWorkspace={currentWorkspace}
-            onOpenWorkspace={(id) => {
-              close();
-              onOpenPanel(id);
-            }}
-            compact={layout.compact}
-            draggable={false}
-            editingMode="external"
-            onRequestEdit={() => {
-              close();
-              onOpenPanel(workspaceId);
-            }}
-          />
-        </Card>
+        <ScrollView style={styles.popoverScroll} showsVerticalScrollIndicator={false}>
+          <Card theme={theme}>
+            <PaperTodoRows
+              items={openItems}
+              file={file}
+              group="open"
+              theme={theme}
+              todos={todos}
+              last
+              currentWorkspace={currentWorkspace}
+              onOpenWorkspace={(id) => {
+                close();
+                onOpenPanel(id);
+              }}
+              compact={layout.compact}
+              draggable={false}
+              editingMode="external"
+              onRequestEdit={() => {
+                close();
+                onOpenPanel(workspaceId);
+              }}
+            />
+          </Card>
+        </ScrollView>
       ) : null}
 
       {todos.error ? (
@@ -3605,229 +3509,56 @@ function WorkspaceTodoPillPopover({
           Open TODO tab
         </Text>
       </Pressable>
-    </>
-  );
-
-  const guard = usePillCornerGuard(!layout.compact);
-
-  // Pill rows are read-only, so there is no expanded editor to reveal here.
-  // In particular, compact hosts already provide a BottomSheetScrollView;
-  // nesting another vertical scroller makes the mobile sheet hard to scroll.
-  return (
-    <View
-      ref={guard.ref}
-      collapsable={false}
-      pointerEvents={guard.hidden ? "none" : "auto"}
-      style={[
-        styles.popover,
-        guard.hidden && styles.popoverHidden,
-        guard.collapsed && styles.popoverCollapsed,
-      ]}
-    >
-      {guard.collapsed ? null : content}
     </View>
   );
 }
 
 export function contributeComposerPills(client: PluginClientContext) {
-  const agents = new Map<string, { id: string; workspaceId: string }>();
-  const pills = new Map<
-    string,
-    { workspaceId: string; visible: boolean; label: string; reg: PluginButtonRegistration }
-  >();
-  // Popovers may be duplicated by compact/overflow hosts, so this is a
-  // refcount rather than a boolean. While any instance is mounted, the pill
-  // must remain registered even when its open-task count reaches zero.
-  const openPopovers = new Map<string, number>();
-  const lifetime = new AbortController();
-  let stopped = false;
-  let polling = false;
-  let queuedForce = false;
-  let agentSubscription: { release(): Promise<void> } | null = null;
+  const onOpenPanel = (workspaceId: string) =>
+    client.openPanel("todos", { workspaceId, location: "explorer" });
 
-  const PopoverContent = (props: PluginButtonContentProps) => {
-    const agentId = props.context === "agent" ? props.agentId : null;
-    useEffect(() => {
-      if (!agentId) return;
-      openPopovers.set(agentId, (openPopovers.get(agentId) ?? 0) + 1);
-      return () => {
-        const remaining = (openPopovers.get(agentId) ?? 0) - 1;
-        if (remaining > 0) openPopovers.set(agentId, remaining);
-        else openPopovers.delete(agentId);
-        const agent = agents.get(agentId);
-        if (agent) syncAgent(agent);
-      };
-    }, [agentId]);
+  function TodoComposerPillItem({ workspaceId, openPopover }: PluginComposerPillItemProps) {
+    const { data } = useTodoList();
+    const workspace = useWorkspace(workspaceId, (snapshot) => ({
+      projectId: snapshot.projectId,
+      projectRootPath: snapshot.projectRootPath,
+    }));
+    // Refcounted rather than boolean so overlapping mounts (e.g. wide/compact
+    // transitions) never clear visibility while another instance is still open.
+    const [openPopovers, setOpenPopovers] = useState(0);
+    // Keep a stable component reference per pill mount so the popover stays
+    // anchored to this pill instance without remounting on task count updates.
+    const [PopoverContent] = useState(
+      () =>
+        function TodoComposerPillPopoverHost(props: PluginComposerPillPopoverProps) {
+          useEffect(() => {
+            setOpenPopovers((count) => count + 1);
+            return () => setOpenPopovers((count) => Math.max(0, count - 1));
+          }, []);
+          return <WorkspaceTodoPillPopover {...props} onOpenPanel={onOpenPanel} />;
+        },
+    );
+
+    const file = resolveWorkspaceFile(data, workspaceId, workspace);
+    const count = file ? openCount([file]) : 0;
+    const { visible, label } = composerPillPresentation(count, openPopovers > 0);
+    if (!visible) return null;
+
     return (
-      <WorkspaceTodoPillPopover
-        {...props}
-        onOpenPanel={(workspaceId) =>
-          client.openPanel("todos", { workspaceId, location: "explorer" })
-        }
+      <ComposerPill
+        icon="ListTodo"
+        label={label}
+        title="TODO"
+        onPress={() => openPopover(PopoverContent)}
       />
     );
-  };
+  }
 
-  const forgetAgent = (agentId: string) => {
-    pills.get(agentId)?.reg.remove();
-    pills.delete(agentId);
-    agents.delete(agentId);
-    openPopovers.delete(agentId);
-  };
-
-  const syncAgent = (agent: { id: string; workspaceId: string }) => {
-    if (stopped) return;
-    const file = resolveWorkspaceFile(
-      latestTodoData,
-      agent.workspaceId,
-      activeWorkspaceEntry(agent.workspaceId),
-    );
-    const count = file ? openCount([file]) : 0;
-    const { visible, label } = composerPillPresentation(
-      count,
-      (openPopovers.get(agent.id) ?? 0) > 0,
-    );
-    const existing = pills.get(agent.id);
-    if (existing && existing.workspaceId === agent.workspaceId) {
-      if (existing.visible !== visible || existing.label !== label) {
-        existing.visible = visible;
-        existing.label = label;
-        existing.reg.update({ visible, label });
-      }
-      return;
-    }
-    existing?.reg.remove();
-    const reg = client.addComposerPill({
-      id: "todos",
-      workspaceId: agent.workspaceId,
-      agentId: agent.id,
-      button: {
-        title: "TODO",
-        icon: "ListTodo",
-        label,
-        visible,
-        behavior: {
-          kind: "popover",
-          Content: PopoverContent,
-        },
-      },
-    });
-    pills.set(agent.id, { workspaceId: agent.workspaceId, visible, label, reg });
-  };
-
-  const syncAll = () => {
-    if (stopped) return;
-    for (const agent of agents.values()) syncAgent(agent);
-  };
-
-  const applyAgent = (agent: {
-    id: string;
-    workspaceId?: string | null;
-    archivedAt?: string | null;
-    internal?: boolean;
-  }) => {
-    if (stopped) return;
-    if (!agent.workspaceId || agent.archivedAt || agent.internal) {
-      forgetAgent(agent.id);
-      return;
-    }
-    const next = { id: agent.id, workspaceId: agent.workspaceId };
-    agents.set(agent.id, next);
-    syncAgent(next);
-  };
-
-  dataListeners.add(syncAll);
-  // Workspace archive/open events can change which file an agent resolves to.
-  const offWorkspaceDir = subscribeWorkspaceDir(syncAll);
-
-  const poll = async (force = false) => {
-    if (stopped || agents.size === 0) return;
-    if (polling || activeMutations > 0) {
-      // Keep the forced recheck pending instead of dropping it (e.g. a `/todo`
-      // add that lands mid-poll or mid-mutation).
-      if (force) queuedForce = true;
-      return;
-    }
-    if (!force && Date.now() - lastFetchAt < POLL_MS - 200) return;
-    polling = true;
-    lastFetchAt = Date.now();
-    const epoch = mutationEpoch;
-    try {
-      const data = await client.rpc(listTodos, {});
-      if (!stopped && activeMutations === 0 && epoch === mutationEpoch) {
-        publishTodoData(data);
-        // Keep any mounted surface's cache in sync too; publishTodoData only
-        // reaches the non-query listeners (the pills).
-        todoQueryClient?.setQueryData(LIST_KEY, data);
-      }
-    } catch {
-      // Transient RPC or reconnect errors recover on the next poll.
-    } finally {
-      polling = false;
-      if (queuedForce) {
-        queuedForce = false;
-        void poll(true);
-      }
-    }
-  };
-
-  const recheck = () => void poll(true);
-  recheckPills = recheck;
-  void poll(true);
-  const timer = setInterval(() => void poll(false), POLL_MS);
-
-  const releaseWorkspaceDir = acquireWorkspaceDirectory(client.paseo);
-
-  void client.paseo.agents
-    .list({ subscribe: {}, signal: lifetime.signal })
-    .then(({ subscription }) => {
-      if (stopped) {
-        void subscription.release();
-        return;
-      }
-      agentSubscription = subscription;
-      subscription.subscribe({
-        snapshot: ({ entries }) => {
-          const hadAgents = agents.size > 0;
-          const seen = new Set<string>();
-          for (const { agent } of entries) {
-            seen.add(agent.id);
-            applyAgent(agent);
-          }
-          for (const agentId of [...agents.keys()]) {
-            if (!seen.has(agentId)) forgetAgent(agentId);
-          }
-          if (!hadAgents && agents.size > 0) void poll(true);
-        },
-        update: (message) => {
-          if (message.type !== "agent_update") return;
-          const hadAgents = agents.size > 0;
-          const update = message.payload;
-          if (update.kind === "remove") forgetAgent(update.agentId);
-          else applyAgent(update.agent);
-          if (!hadAgents && agents.size > 0) void poll(true);
-        },
-      });
-    })
-    .catch((error: unknown) => {
-      if (!lifetime.signal.aborted) console.error("[todo] agent observation failed", error);
-    });
-
-  return () => {
-    stopped = true;
-    if (recheckPills === recheck) recheckPills = null;
-    clearInterval(timer);
-    dataListeners.delete(syncAll);
-    offWorkspaceDir();
-    releaseWorkspaceDir();
-    lifetime.abort();
-    void agentSubscription?.release();
-    agentSubscription = null;
-    for (const pill of pills.values()) pill.reg.remove();
-    pills.clear();
-    agents.clear();
-    openPopovers.clear();
-  };
+  return client.addComposerPillItem({
+    id: "todos",
+    title: "TODO",
+    Component: TodoComposerPillItem,
+  });
 }
 
 export function WorkspaceTodosPanel({
@@ -4410,15 +4141,17 @@ const styles = StyleSheet.create({
     padding: 8,
     gap: 8,
   },
-  paperMenuButton: {
+  paperDeleteConfirmButton: {
+    height: 30,
+    borderRadius: 9,
+    borderWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: 9,
     flexDirection: "row",
     alignItems: "center",
-    gap: 7,
-    paddingHorizontal: 9,
-    paddingVertical: 7,
-    borderRadius: 7,
+    justifyContent: "center",
+    gap: 5,
   },
-  paperMenuText: {
+  paperDeleteConfirmText: {
     fontSize: 12,
     fontWeight: "500",
   },
@@ -4536,22 +4269,17 @@ const styles = StyleSheet.create({
     paddingHorizontal: 4,
   },
   popover: {
+    flexShrink: 1,
+    minHeight: 0,
+    padding: 12,
     gap: 8,
   },
-  popoverHidden: {
-    // Transparent while placement is being classified; layout is unaffected,
-    // so the host still measures the real content box.
-    opacity: 0,
-  },
-  popoverCollapsed: {
-    // Collapses the plugin's own content box when classified as the corner
-    // duplicate; on web, `useSuppressWebPopoverSurface` also hides the
-    // enclosing host `MenuOverlay` (chrome + duplicate backdrop).
-    width: 0,
-    height: 0,
-    overflow: "hidden",
+  popoverScroll: {
+    flexShrink: 1,
+    minHeight: 0,
   },
   popoverSidebarButton: {
+    flexShrink: 0,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
