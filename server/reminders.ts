@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { mkdir, readFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import type { PluginNotifications } from "@getpaseo/plugin/server";
 import {
   formatReminderLabel,
@@ -26,6 +26,17 @@ export const SCAN_INTERVAL_MS = 30_000;
 
 const STATE_DIR = "todo-plugin";
 const STATE_FILE = "reminders.json";
+const TARGETS_FILE = "targets.json";
+
+export type CachedReminderTarget = {
+  label: string;
+  path: string;
+};
+
+export type ReminderTargetsCache = {
+  version: 1;
+  projects: CachedReminderTarget[];
+};
 
 export type ReminderCandidate = {
   /** Stable identity: file path + due moment + full task text. */
@@ -181,20 +192,167 @@ export function reminderBody(candidate: ReminderCandidate, now: number): string 
   return `${candidate.projectLabel} · ${when}${suffix}`;
 }
 
-export async function collectTodoFiles(paseo: PaseoApi) {
-  const paths = new Map<string, string>();
-  try {
-    const targets = await resolveTodoTargets(paseo);
-    paths.set(targets.canonicalInboxPath, "Inbox");
-    for (const project of targets.projects) {
-      if (!paths.has(project.canonicalPath)) paths.set(project.canonicalPath, project.label);
-    }
-  } catch (error) {
-    // Inbox reminders do not depend on project enumeration; a daemon API
-    // failure must not silence them too.
-    console.error("[todo] reminder scan could not list projects", error);
-    paths.set(await canonicalTodoPath(INBOX_FILE), "Inbox");
+export function extractCachedTargets(
+  projects: readonly { label: string; path: string; canonicalPath: string }[],
+  canonicalInboxPath: string,
+): CachedReminderTarget[] {
+  const ordered = [...projects].sort(
+    (a, b) => a.path.localeCompare(b.path) || a.label.localeCompare(b.label),
+  );
+  const seen = new Set<string>([canonicalInboxPath]);
+  const cached: CachedReminderTarget[] = [];
+  for (const project of ordered) {
+    if (seen.has(project.canonicalPath)) continue;
+    seen.add(project.canonicalPath);
+    cached.push({ label: project.label, path: project.path });
   }
+  return cached;
+}
+
+function normalizeCachedTargets(projects: readonly CachedReminderTarget[]): CachedReminderTarget[] {
+  return [...projects]
+    .filter((entry) => entry.label.length > 0 && entry.path.length > 0)
+    .sort((a, b) => a.path.localeCompare(b.path) || a.label.localeCompare(b.label));
+}
+
+function serializeNormalizedTargets(normalized: readonly CachedReminderTarget[]): string {
+  return `${JSON.stringify({ version: 1, projects: [...normalized] } satisfies ReminderTargetsCache)}\n`;
+}
+
+/** Corrupt or missing cache degrades to empty: cold-start scans still cover Inbox. */
+export async function loadReminderTargets(targetsPath: string): Promise<CachedReminderTarget[]> {
+  try {
+    const parsed = JSON.parse(await readFile(targetsPath, "utf8")) as Partial<ReminderTargetsCache>;
+    if (parsed && Array.isArray(parsed.projects)) {
+      const projects: CachedReminderTarget[] = [];
+      for (const entry of parsed.projects) {
+        if (
+          entry &&
+          typeof entry.label === "string" &&
+          entry.label.length > 0 &&
+          typeof entry.path === "string" &&
+          entry.path.length > 0
+        ) {
+          projects.push({ label: entry.label, path: entry.path });
+        }
+      }
+      return projects;
+    }
+  } catch {
+    // Missing or unreadable: start with empty cache.
+  }
+  return [];
+}
+
+export async function saveReminderTargets(
+  targetsPath: string,
+  projects: readonly CachedReminderTarget[],
+): Promise<void> {
+  await mkdir(dirname(targetsPath), { recursive: true });
+  await writeText(targetsPath, serializeNormalizedTargets(normalizeCachedTargets(projects)));
+}
+
+let targetSyncQueue: Promise<unknown> = Promise.resolve();
+let targetsRevisionCounter = 0;
+const appliedTargetsRevision = new Map<string, number>();
+
+/** Allocate a monotonically increasing snapshot revision before reading live project targets. */
+export function nextReminderTargetsRevision(): number {
+  targetsRevisionCounter += 1;
+  return targetsRevisionCounter;
+}
+
+/**
+ * Persist the known project targets only when they actually changed, serialized
+ * so concurrent `listTodos` and scanner passes never interleave writes or let
+ * an older snapshot overwrite a newer one.
+ */
+export function syncReminderTargets(
+  targetsPath: string,
+  projects: readonly CachedReminderTarget[],
+  revision?: number,
+): Promise<boolean> {
+  const syncRevision = revision ?? nextReminderTargetsRevision();
+  const pathKey = resolve(targetsPath);
+  const run = targetSyncQueue.then(async () => {
+    const lastApplied = appliedTargetsRevision.get(pathKey);
+    if (lastApplied !== undefined && syncRevision < lastApplied) return false;
+    try {
+      const normalized = normalizeCachedTargets(projects);
+      const next = serializeNormalizedTargets(normalized);
+      const existing = await readText(targetsPath);
+      if (existing === "" && normalized.length === 0) {
+        appliedTargetsRevision.set(pathKey, syncRevision);
+        return false;
+      }
+      if (existing === next) {
+        appliedTargetsRevision.set(pathKey, syncRevision);
+        return false;
+      }
+      await mkdir(dirname(targetsPath), { recursive: true });
+      await writeText(targetsPath, next);
+      appliedTargetsRevision.set(pathKey, syncRevision);
+      return true;
+    } catch (error) {
+      console.error(`[todo] reminder targets cache write failed for ${targetsPath}`, error);
+      return false;
+    }
+  });
+  targetSyncQueue = run.catch(() => {});
+  return run;
+}
+
+export async function collectTodoFiles(
+  paseo: PaseoApi | null,
+  options?: {
+    targetsPath?: string;
+    cachedTargets?: readonly CachedReminderTarget[];
+  },
+) {
+  const paths = new Map<string, string>();
+  const addFallbackTargets = async () => {
+    paths.set(await canonicalTodoPath(INBOX_FILE), "Inbox");
+    const cached =
+      options?.cachedTargets ??
+      (options?.targetsPath ? await loadReminderTargets(options.targetsPath) : []);
+    for (const entry of cached) {
+      try {
+        const canonical = await canonicalTodoPath(entry.path);
+        if (!paths.has(canonical)) paths.set(canonical, entry.label);
+      } catch (error) {
+        console.error(`[todo] reminder scan could not resolve cached path ${entry.path}`, error);
+      }
+    }
+  };
+
+  if (paseo) {
+    let targets: Awaited<ReturnType<typeof resolveTodoTargets>> | null = null;
+    const targetsRevision = options?.targetsPath ? nextReminderTargetsRevision() : undefined;
+    try {
+      targets = await resolveTodoTargets(paseo);
+    } catch (error) {
+      // Inbox and cached project reminders do not depend on live project
+      // enumeration; a daemon API failure must not silence them.
+      console.error("[todo] reminder scan could not list projects", error);
+      await addFallbackTargets();
+    }
+    if (targets) {
+      paths.set(targets.canonicalInboxPath, "Inbox");
+      for (const project of targets.projects) {
+        if (!paths.has(project.canonicalPath)) paths.set(project.canonicalPath, project.label);
+      }
+      if (options?.targetsPath) {
+        await syncReminderTargets(
+          options.targetsPath,
+          extractCachedTargets(targets.projects, targets.canonicalInboxPath),
+          targetsRevision,
+        );
+      }
+    }
+  } else {
+    await addFallbackTargets();
+  }
+
   const results = await Promise.all(
     [...paths.entries()].map(async ([path, label]) => {
       try {
@@ -213,22 +371,37 @@ export function defaultReminderStatePath(paseoHome: string): string {
   return join(paseoHome, STATE_DIR, STATE_FILE);
 }
 
+export function defaultReminderTargetsPath(paseoHome: string): string {
+  return join(paseoHome, STATE_DIR, TARGETS_FILE);
+}
+
+export type ReminderScannerHandle = {
+  /** Attach (or refresh) the Paseo API handle; the first attachment triggers an immediate live scan. */
+  setPaseo(paseo: PaseoApi): void;
+  stop(): Promise<void>;
+};
+
 /**
- * Periodic reminder scanner. The daemon subprocess is long-lived, so a plain
- * interval works; the state file makes fires survive reloads and restarts.
- * Overlapping passes are impossible (a pass must settle before the next
- * starts), and every failure only delays the next pass by one interval.
+ * Periodic reminder scanner that starts immediately on plugin load: before a
+ * `paseo` handle arrives from an RPC or hook, it scans Inbox plus any cached
+ * project targets; once `setPaseo` attaches a live handle, it upgrades to live
+ * project enumeration and refreshes the cache. Overlapping passes are
+ * impossible (a pass must settle before the next starts), and every failure
+ * only delays the next pass by one interval.
  */
-export function startReminderScanner(deps: {
-  paseo: PaseoApi;
+export function createReminderScanner(deps: {
+  paseo?: PaseoApi | null;
   notifications: PluginNotifications;
   statePath: string;
+  targetsPath?: string;
   intervalMs?: number;
   now?: () => number;
-}): () => Promise<void> {
+}): ReminderScannerHandle {
   const intervalMs = deps.intervalMs ?? SCAN_INTERVAL_MS;
   const now = deps.now ?? (() => Date.now());
+  let currentPaseo: PaseoApi | null = deps.paseo ?? null;
   let stopped = false;
+  let rescanRequested = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
 
   const send = async (candidate: ReminderCandidate): Promise<boolean> => {
@@ -251,20 +424,62 @@ export function startReminderScanner(deps: {
   const pass = async () => {
     if (stopped) return;
     try {
-      const files = await collectTodoFiles(deps.paseo);
+      const files = await collectTodoFiles(currentPaseo, { targetsPath: deps.targetsPath });
       if (stopped) return;
       await runReminderScan({ files, statePath: deps.statePath, now: now(), send });
     } catch (error) {
       console.error("[todo] reminder scan failed", error);
-    } finally {
-      if (!stopped) timer = setTimeout(() => { pending = pass(); }, intervalMs);
     }
   };
 
-  let pending = pass();
-  return () => {
-    stopped = true;
-    if (timer) clearTimeout(timer);
-    return pending;
+  const runLoop = async () => {
+    await pass();
+    while (rescanRequested && !stopped) {
+      rescanRequested = false;
+      await pass();
+    }
+    if (!stopped) {
+      timer = setTimeout(() => {
+        timer = null;
+        pending = runLoop();
+      }, intervalMs);
+    }
   };
+
+  let pending = runLoop();
+
+  return {
+    setPaseo(paseo: PaseoApi) {
+      const wasNull = currentPaseo === null;
+      currentPaseo = paseo;
+      if (!wasNull || stopped) return;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+        pending = runLoop();
+      } else {
+        rescanRequested = true;
+      }
+    },
+    stop() {
+      stopped = true;
+      rescanRequested = false;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      return pending;
+    },
+  };
+}
+
+export function startReminderScanner(deps: {
+  paseo?: PaseoApi | null;
+  notifications: PluginNotifications;
+  statePath: string;
+  targetsPath?: string;
+  intervalMs?: number;
+  now?: () => number;
+}): () => Promise<void> {
+  return createReminderScanner(deps).stop;
 }

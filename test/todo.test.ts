@@ -18,7 +18,11 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, beforeEach, describe, test } from "node:test";
-import type { PluginHandlerContext, PluginNotificationSendInput } from "@getpaseo/plugin/server";
+import type {
+  PluginHandlerContext,
+  PluginNotificationSendInput,
+  PluginServerContext,
+} from "@getpaseo/plugin/server";
 
 // The server module reads homedir() at load time, so point HOME at a sandbox
 // before importing it. Nothing here touches the real ~/TODO.md.
@@ -31,6 +35,7 @@ process.env.HOME = HOME;
 
 const server = await import("../server/todo");
 const reminders = await import("../server/reminders");
+const serverEntry = await import("../index.server");
 
 type FakeProject = { projectId: string; projectRootPath: string; projectDisplayName: string };
 
@@ -2208,5 +2213,329 @@ describe("reminder scanning", () => {
       reminders.reminderBody(candidate, dueAt + 30_000).includes("overdue"),
       false,
     );
+  });
+
+  test("cold-start collectTodoFiles scans inbox and cached projects, deduplicates symlinks, and survives corruption", async () => {
+    const inboxFile = join(HOME, "TODO.md");
+    const targetsPath = join(SCAN_HOME, "cold-targets.json");
+    const alias = join(SANDBOX, "zz-cold-alias");
+    const missing = join(SANDBOX, "deleted-project", "TODO.md");
+    try {
+      writeFileSync(inboxFile, "- [ ] inbox cold !2026-12-05 08:00\n");
+      writeFileSync(FILE, "- [ ] proj cold !2026-12-05 08:30\n");
+      rmSync(alias, { force: true });
+      symlinkSync(ROOT, alias);
+      await reminders.saveReminderTargets(targetsPath, [
+        { label: "P1", path: FILE },
+        { label: "Alias", path: join(alias, "TODO.md") },
+        { label: "InboxDup", path: inboxFile },
+        { label: "Deleted", path: missing },
+      ]);
+
+      const collected = await reminders.collectTodoFiles(null, { targetsPath });
+      assert.deepEqual(
+        collected.map((file) => ({ label: file.label, count: file.items.length })),
+        [
+          { label: "Inbox", count: 1 },
+          { label: "Deleted", count: 0 },
+          { label: "P1", count: 1 },
+        ],
+      );
+      assert.equal(collected[2].path, realpathSync(FILE));
+
+      // Corrupt cache degrades to Inbox only instead of failing.
+      writeFileSync(targetsPath, "{broken", "utf8");
+      const degraded = await reminders.collectTodoFiles(null, { targetsPath });
+      assert.deepEqual(
+        degraded.map((file) => file.label),
+        ["Inbox"],
+      );
+    } finally {
+      rmSync(alias, { force: true });
+      rmSync(inboxFile, { force: true });
+      rmSync(targetsPath, { force: true });
+    }
+  });
+
+  test("collectTodoFiles refreshes targets cache and falls back to it when project listing fails", async () => {
+    const inboxFile = join(HOME, "TODO.md");
+    const targetsPath = join(SCAN_HOME, "sync-targets.json");
+    try {
+      writeFileSync(inboxFile, "- [ ] inbox task !2026-12-05 08:00\n");
+      writeFileSync(FILE, "- [ ] proj task !2026-12-05 08:30\n");
+      rmSync(targetsPath, { force: true });
+
+      await reminders.collectTodoFiles(ctx.paseo, { targetsPath });
+      const cached = await reminders.loadReminderTargets(targetsPath);
+      assert.deepEqual(cached, [{ label: "P1", path: FILE }]);
+
+      // Unchanged target list is a no-op write.
+      assert.equal(await reminders.syncReminderTargets(targetsPath, cached), false);
+
+      // Transient projects.list() failure still scans cached projects alongside Inbox.
+      const failingPaseo = {
+        projects: { list: async () => { throw new Error("daemon offline"); } },
+      } as unknown as Parameters<typeof reminders.collectTodoFiles>[0];
+      const fallback = await reminders.collectTodoFiles(failingPaseo, { targetsPath });
+      assert.deepEqual(
+        fallback.map((file) => file.label),
+        ["Inbox", "P1"],
+      );
+
+      // Clearing all projects updates the existing cache file; absent file stays absent on empty or invalid-only input.
+      assert.equal(await reminders.syncReminderTargets(targetsPath, []), true);
+      assert.deepEqual(await reminders.loadReminderTargets(targetsPath), []);
+      rmSync(targetsPath, { force: true });
+      assert.equal(await reminders.syncReminderTargets(targetsPath, []), false);
+      assert.equal(existsSync(targetsPath), false);
+      assert.equal(
+        await reminders.syncReminderTargets(targetsPath, [
+          { label: "", path: FILE },
+          { label: "MissingPath", path: "" },
+        ]),
+        false,
+      );
+      assert.equal(existsSync(targetsPath), false);
+    } finally {
+      rmSync(inboxFile, { force: true });
+      rmSync(targetsPath, { force: true });
+    }
+  });
+
+  test("extractCachedTargets deduplicates symlink aliases deterministically regardless of input order", () => {
+    const inboxCanonical = "/real/home/TODO.md";
+    const sharedCanonical = "/real/repo/TODO.md";
+    const otherCanonical = "/real/other/TODO.md";
+    const entryA = { label: "Alpha", path: "/links/a-alias/TODO.md", canonicalPath: sharedCanonical };
+    const entryZ = { label: "Zeta", path: "/links/z-alias/TODO.md", canonicalPath: sharedCanonical };
+    const entrySamePathLaterLabel = {
+      label: "Beta",
+      path: "/links/a-alias/TODO.md",
+      canonicalPath: sharedCanonical,
+    };
+    const other = { label: "Other", path: "/real/other/TODO.md", canonicalPath: otherCanonical };
+    const inboxAlias = { label: "HomeLink", path: "/links/0-home/TODO.md", canonicalPath: inboxCanonical };
+
+    const expected = [
+      { label: "Alpha", path: "/links/a-alias/TODO.md" },
+      { label: "Other", path: "/real/other/TODO.md" },
+    ];
+    assert.deepEqual(
+      reminders.extractCachedTargets(
+        [entryZ, other, entrySamePathLaterLabel, inboxAlias, entryA],
+        inboxCanonical,
+      ),
+      expected,
+    );
+    assert.deepEqual(
+      reminders.extractCachedTargets(
+        [entryA, inboxAlias, entryZ, other, entrySamePathLaterLabel],
+        inboxCanonical,
+      ),
+      expected,
+    );
+  });
+
+  test("syncReminderTargets ignores stale snapshot revisions after a newer revision is applied", async () => {
+    const targetsPath = join(SCAN_HOME, "revision-targets.json");
+    rmSync(targetsPath, { force: true });
+    try {
+      const staleRev = reminders.nextReminderTargetsRevision();
+      const freshRev = reminders.nextReminderTargetsRevision();
+      const fresh = [{ label: "Fresh", path: join(SANDBOX, "fresh", "TODO.md") }];
+      const stale = [{ label: "Stale", path: join(SANDBOX, "stale", "TODO.md") }];
+
+      // Newer snapshot persists first.
+      assert.equal(await reminders.syncReminderTargets(targetsPath, fresh, freshRev), true);
+      assert.deepEqual(await reminders.loadReminderTargets(targetsPath), fresh);
+
+      // Older snapshot arriving later must not overwrite the newer cache.
+      assert.equal(await reminders.syncReminderTargets(targetsPath, stale, staleRev), false);
+      assert.deepEqual(await reminders.loadReminderTargets(targetsPath), fresh);
+
+      // Even when a newer snapshot matches what is already on disk (no-op write),
+      // its revision still blocks an older snapshot from overwriting it.
+      const olderThanNoopRev = reminders.nextReminderTargetsRevision();
+      const noopRev = reminders.nextReminderTargetsRevision();
+      assert.equal(await reminders.syncReminderTargets(targetsPath, fresh, noopRev), false);
+      assert.equal(await reminders.syncReminderTargets(targetsPath, stale, olderThanNoopRev), false);
+      assert.deepEqual(await reminders.loadReminderTargets(targetsPath), fresh);
+
+      // A subsequent newer revision still updates normally.
+      const latestRev = reminders.nextReminderTargetsRevision();
+      const latest = [{ label: "Latest", path: join(SANDBOX, "latest", "TODO.md") }];
+      assert.equal(await reminders.syncReminderTargets(targetsPath, latest, latestRev), true);
+      assert.deepEqual(await reminders.loadReminderTargets(targetsPath), latest);
+    } finally {
+      rmSync(targetsPath, { force: true });
+    }
+  });
+
+  test("createReminderScanner notifies on cold start and immediately upgrades when setPaseo attaches while idle", { timeout: 5000 }, async (t) => {
+    const inboxFile = join(HOME, "TODO.md");
+    const statePath = join(SCAN_HOME, "cold-upgrade-state.json");
+    const targetsPath = join(SCAN_HOME, "cold-upgrade-targets.json");
+    rmSync(statePath, { force: true });
+    rmSync(targetsPath, { force: true });
+    const intervalMs = 60_000;
+    const idleScheduled = deferred<ReturnType<typeof setTimeout>>();
+    const clearedTimers: unknown[] = [];
+    const timeout = globalThis.setTimeout;
+    const clear = globalThis.clearTimeout;
+    t.mock.method(globalThis, "setTimeout", (...args: Parameters<typeof timeout>) => {
+      const timer = timeout(...args);
+      if (args[1] === intervalMs) idleScheduled.resolve(timer);
+      return timer;
+    });
+    t.mock.method(globalThis, "clearTimeout", (...args: Parameters<typeof clear>) => {
+      if (args[0] !== undefined) clearedTimers.push(args[0]);
+      return clear(...args);
+    });
+    const inboxSent = deferred<PluginNotificationSendInput>();
+    const projectSent = deferred<PluginNotificationSendInput>();
+    const sent: string[] = [];
+    let scanner: ReturnType<typeof reminders.createReminderScanner> | null = null;
+    try {
+      writeFileSync(inboxFile, "- [ ] inbox ping !2026-12-05 08:00\n");
+      writeFileSync(FILE, "- [ ] project ping !2026-12-05 08:30\n");
+      scanner = reminders.createReminderScanner({
+        notifications: {
+          send: async (input) => {
+            sent.push(input.title);
+            if (input.title === "inbox ping") inboxSent.resolve(input);
+            if (input.title === "project ping") projectSent.resolve(input);
+            return { status: "sent", notificationId: "n" };
+          },
+        },
+        statePath,
+        targetsPath,
+        intervalMs,
+        now: () => NOW,
+      });
+
+      // Cold pass notifies Inbox, persists state, and enters the idle interval timer.
+      await inboxSent.promise;
+      const idleTimer = await idleScheduled.promise;
+      assert.deepEqual(sent, ["inbox ping"]);
+
+      // Attaching paseo while idle clears the pending timer and immediately runs a live scan.
+      scanner.setPaseo(ctx.paseo);
+      assert.ok(clearedTimers.includes(idleTimer));
+      await projectSent.promise;
+      await scanner.stop();
+      assert.deepEqual(sent, ["inbox ping", "project ping"]);
+      assert.deepEqual(await reminders.loadReminderTargets(targetsPath), [{ label: "P1", path: FILE }]);
+    } finally {
+      await scanner?.stop();
+      rmSync(inboxFile, { force: true });
+      rmSync(statePath, { force: true });
+      rmSync(targetsPath, { force: true });
+    }
+  });
+
+  test("createReminderScanner queues a live rescan if setPaseo arrives during an in-flight cold pass", { timeout: 5000 }, async () => {
+    const inboxFile = join(HOME, "TODO.md");
+    const statePath = join(SCAN_HOME, "inflight-upgrade-state.json");
+    const targetsPath = join(SCAN_HOME, "inflight-upgrade-targets.json");
+    rmSync(statePath, { force: true });
+    rmSync(targetsPath, { force: true });
+    const coldSending = deferred<void>();
+    const releaseCold = deferred<void>();
+    const projectSent = deferred<void>();
+    let scanner: ReturnType<typeof reminders.createReminderScanner> | null = null;
+    try {
+      writeFileSync(inboxFile, "- [ ] cold task !2026-12-05 08:00\n");
+      writeFileSync(FILE, "- [ ] live project task !2026-12-05 08:30\n");
+      scanner = reminders.createReminderScanner({
+        notifications: {
+          send: async (input) => {
+            if (input.title === "cold task") {
+              coldSending.resolve();
+              await releaseCold.promise;
+            } else if (input.title === "live project task") {
+              projectSent.resolve();
+            }
+            return { status: "sent", notificationId: "n" };
+          },
+        },
+        statePath,
+        targetsPath,
+        intervalMs: 60_000,
+        now: () => NOW,
+      });
+
+      await coldSending.promise;
+      scanner.setPaseo(ctx.paseo);
+      releaseCold.resolve();
+      await projectSent.promise;
+      await scanner.stop();
+      assert.deepEqual(await reminders.loadReminderTargets(targetsPath), [{ label: "P1", path: FILE }]);
+    } finally {
+      releaseCold.resolve();
+      await scanner?.stop();
+      rmSync(inboxFile, { force: true });
+      rmSync(statePath, { force: true });
+      rmSync(targetsPath, { force: true });
+    }
+  });
+
+  test("index.server starts scanning on load and unregisters bootstrap hooks once paseo is captured", { timeout: 5000 }, async () => {
+    const inboxFile = join(HOME, "TODO.md");
+    const statePath = reminders.defaultReminderStatePath(server.PASEO_HOME);
+    const targetsPath = reminders.defaultReminderTargetsPath(server.PASEO_HOME);
+    rmSync(statePath, { force: true });
+    rmSync(targetsPath, { force: true });
+
+    const dueToken = formatReminderToken(Date.now() - 60_000);
+    const inboxFired = deferred<PluginNotificationSendInput>();
+    const projectFired = deferred<PluginNotificationSendInput>();
+    const hooks = new Map<string, { handler: (payload: unknown, context: PluginHandlerContext) => Promise<void>; removed: boolean }>();
+    const rpcHandlers = new Map<string, (input: unknown, context: PluginHandlerContext) => unknown>();
+
+    const fakeServer = {
+      notifications: {
+        send: async (input: PluginNotificationSendInput) => {
+          if (input.title === "entry inbox") inboxFired.resolve(input);
+          if (input.title === "entry project") projectFired.resolve(input);
+          return { status: "sent" as const, notificationId: "n" };
+        },
+      },
+      addHook: (name: string, handler: (payload: unknown, context: PluginHandlerContext) => Promise<void>) => {
+        const entry = { handler, removed: false };
+        hooks.set(name, entry);
+        return () => { entry.removed = true; };
+      },
+      handle: (contract: { name: string }, handler: (input: unknown, context: PluginHandlerContext) => unknown) => {
+        rpcHandlers.set(contract.name, handler);
+      },
+    } as unknown as PluginServerContext;
+
+    let cleanup: (() => void | Promise<void>) | undefined;
+    try {
+      writeFileSync(inboxFile, `- [ ] entry inbox ${dueToken}\n`);
+      writeFileSync(FILE, `- [ ] entry project ${dueToken}\n`);
+      cleanup = serverEntry.default(fakeServer);
+
+      // Cold start notifies Inbox before any RPC or hook runs.
+      await inboxFired.promise;
+      assert.deepEqual([...hooks.keys()].sort(), ["agent.turn.before", "workspace.create.after"]);
+      assert.equal(hooks.get("agent.turn.before")?.removed, false);
+
+      // A background hook captures paseo, upgrades the scanner, and unregisters bootstrap hooks.
+      await hooks.get("workspace.create.after")!.handler({}, ctx);
+      assert.equal(hooks.get("workspace.create.after")?.removed, true);
+      assert.equal(hooks.get("agent.turn.before")?.removed, true);
+      await projectFired.promise;
+
+      // listTodos also keeps the cached project targets synchronized.
+      rmSync(targetsPath, { force: true });
+      await rpcHandlers.get("todo.list")!({}, ctx);
+      assert.deepEqual(await reminders.loadReminderTargets(targetsPath), [{ label: "P1", path: FILE }]);
+    } finally {
+      await cleanup?.();
+      rmSync(inboxFile, { force: true });
+      rmSync(statePath, { force: true });
+      rmSync(targetsPath, { force: true });
+    }
   });
 });

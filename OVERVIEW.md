@@ -25,11 +25,11 @@ Requires Paseo 0.20.0 or later (composer pills use the declarative pill API intr
 - Tasks with a reminder show a clickable bell chip under the title with relative dates (`Today 18:00`, `Tomorrow 09:00`, `Fri 15:00`), colored red once overdue, amber within 24 hours, and muted otherwise.
 - Tap the bell in the composer while adding a task, or tap the bell in an open card's toolbar (or its reminder chip) to open the reminder picker — with one-tap shortcuts (In 1 hour, This evening, Tomorrow, Next week), a month calendar, and quick/custom time controls.
 - Use the **Reminders** filter on the TODO screen to review all scheduled tasks grouped into Overdue, Today, and Upcoming.
-- Completed tasks never notify. Reminders fire once per task text; editing the text re-arms them. A daemon restart re-fires missed reminders within a 24-hour grace window, and the scanner starts once any client uses the plugin.
+- Completed tasks never notify. Reminders fire once per task text; editing the text re-arms them. The scanner starts with the plugin (covering Inbox and cached project lists immediately, then refreshing projects once the daemon API is available), and a daemon restart re-fires missed reminders within a 24-hour grace window.
 
 ## Storage and safety
 
 - All data stays local on the daemon host as `- [ ]` Markdown checkboxes with no external network requests.
 - Indented lines beneath a task store its note; a linked workspace is saved at the top of the note as `[name](paseo:workspace:<id>)`; reminder times live inside the task text as `!YYYY-MM-DD HH:mm` tokens.
-- Which reminders already fired is tracked in a small state file under `~/.paseo/todo-plugin/`; deleting it only re-fires reminders still inside the grace window.
+- Which reminders already fired and the cached project paths for cold-start scans are tracked in small state files under `~/.paseo/todo-plugin/`; deleting them only clears the project cache until the next sync and re-fires reminders still inside the grace window.
 - `TODO.md` is created only when you add a task. Edits preserve surrounding content and line endings, and writes are rejected if the file changed on disk since the last refresh.
